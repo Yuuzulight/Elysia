@@ -3,29 +3,29 @@ use elysia_core::{raft::Role, sim::Sim, storage::*, sync::*};
 fn recovery() {
     use std::fs;
     let p = std::env::temp_dir().join(format!("elysia-{}-wal", std::process::id()));
-    fs::File::create_new(&p).unwrap();
+    fs::create_dir(&p).unwrap();
     let mut s = Store::open(&p).unwrap();
     s.write(1, Some(42)).unwrap();
-    s.flush();
+
     assert_eq!(s.get(1), Some(42));
     s.write(1, None).unwrap();
-    s.flush();
-    s.compact();
+
     assert_eq!(s.get(1), None);
     drop(s);
-    let mut b = fs::read(&p).unwrap();
+    let wal = p.join("1.wal");
+    let mut b = fs::read(&wal).unwrap();
     for end in 28..b.len() {
-        fs::write(&p, &b[..end]).unwrap();
+        fs::write(&wal, &b[..end]).unwrap();
         assert_eq!(Store::open(&p).unwrap().get(1), Some(42));
-        assert_eq!(fs::metadata(&p).unwrap().len(), 28)
+        assert_eq!(fs::metadata(&wal).unwrap().len(), 28)
     }
-    fs::write(&p, &b).unwrap();
+    fs::write(&wal, &b).unwrap();
     assert_eq!(Store::open(&p).unwrap().get(1), None);
     b[9] ^= 1;
-    fs::write(&p, &b).unwrap();
+    fs::write(&wal, &b).unwrap();
     assert!(Store::open(&p).is_err());
-    assert_eq!(fs::read(&p).unwrap(), b);
-    fs::remove_file(p).unwrap();
+    assert_eq!(fs::read(&wal).unwrap(), b);
+    fs::remove_dir_all(p).unwrap();
 }
 #[test]
 fn offline() {
