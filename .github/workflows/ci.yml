@@ -10,6 +10,7 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo fmt --check
+      - run: cargo check --locked -j 2 -p elysia-core --no-default-features
       - run: cargo clippy -j 2 --all-targets -- -D warnings
       - run: cargo test --locked -j 2 -- --test-threads=2
       - run: rustup target add wasm32-unknown-unknown

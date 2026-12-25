@@ -17,7 +17,7 @@ pub extern "C" fn step(op: u32, a: u32, b: u32, c: u32) -> *const u32 {
             1 if i < 3 => sim.kill(i),
             2 if i < 3 => sim.restart(i),
             3 => sim.partition = a,
-            4 => {
+            4 if a <= 100 => {
                 sim.drop_percent = a;
                 sim.reorder = b != 0
             }
