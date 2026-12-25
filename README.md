@@ -1,7 +1,7 @@
 # Elysia 0.1
 
 A deterministic Rust laboratory for crash recovery, offline memory sync and consensus.
-Two workspace crates, zero third-party dependencies. CPU only.
+Two workspace crates. Native std sync uses BLAKE3. The no-default-features core and Wasm remain dependency-free apart from workspace code. CPU only.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/dark.svg">
@@ -19,6 +19,33 @@ rustup target add wasm32-unknown-unknown
 cargo build -j 2 --release --target wasm32-unknown-unknown -p elysia-wasm
 node smoke.mjs
 ```
+
+## Native TCP sync (Milestone 2)
+
+Open one Peer per dedicated Store directory with a permanent unique device ID. Both hosts supply the same random 32-byte secret. Pass None only on trusted isolated networks. Keyed BLAKE3 authenticates individual frames without encryption or replay protection. Use a protected network such as Tailscale for remote access.
+
+```rust
+use elysia_core::peer::Peer;
+use std::net::{SocketAddr, TcpListener};
+
+fn server(listener: &TcpListener, secret: [u8; 32]) -> std::io::Result<()> {
+    let mut peer = Peer::open("server-db", 1, Some(secret))?;
+    peer.serve_once(listener)?;
+    Ok(())
+}
+
+fn client(addr: SocketAddr, secret: [u8; 32], now_ms: u64) -> std::io::Result<()> {
+    let mut peer = Peer::open("client-db", 2, Some(secret))?;
+    peer.write(now_ms, 7, Some(42))?;
+    let counts = peer.connect(addr)?;
+    println!("{counts:?}");
+    Ok(())
+}
+```
+
+Bind the listener to a reachable interface and repeat serve_once for successive connections. Each connection exchanges Hello IDs, then runs Summary → DeltaRequest → DeltaBatch → Ack in each direction. Summaries list every key and its winning (physical milliseconds, logical counter, device ID). Only newer or missing edits travel in batches. Stats counts edits, excluding metadata. Frames use ELYS, version 1, message type, authentication flag, little-endian u32 payload length, payload, little-endian CRC32 over header and payload, then an optional 32-byte tag over all preceding bytes.
+
+The 8 MiB payload limit permits 204,600 keys including retained tombstones (41 bytes each). Each commit rewrites a checksummed SYNC snapshot before applying Store writes and acknowledging. Reopen Peer after I/O errors to repair interrupted writes. Retry dropped sessions, as directions commit separately. First open imports existing live Store values at clock zero. Thereafter write exclusively through Peer. Raw Store writes bypass version tracking. Loopback tests cover the protocol. LAN and Tailscale deployment remain untested.
 
 ## Guarantees and boundaries
 

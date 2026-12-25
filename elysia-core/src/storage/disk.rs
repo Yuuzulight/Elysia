@@ -300,6 +300,21 @@ impl Store {
     }
 }
 
+impl Store {
+    pub(crate) fn snapshot_sync(&mut self, bytes: &[u8]) -> Result<()> {
+        self.begin()?;
+        publish(&self.dir, "SYNC", &frame(bytes))?;
+        self.failed = false;
+        Ok(())
+    }
+    pub(crate) fn load_sync(&self) -> Result<Option<Vec<u8>>> {
+        match fs::read(self.dir.join("SYNC")) {
+            Ok(raw) => Ok(Some(unpack(&raw)?.to_vec())),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
