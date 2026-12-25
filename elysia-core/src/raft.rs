@@ -185,6 +185,7 @@ impl Node {
             return vec![];
         }
         self.term += 1;
+        self.incoming = Transfer::default();
         self.elapsed = 0;
         self.vote = Some(self.id);
         self.role = Role::Candidate;
@@ -268,6 +269,7 @@ impl Node {
                     return vec![];
                 };
                 if index == 0
+                    || index < self.incoming.index
                     || last_term == 0
                     || last_term > self.term
                     || offset >= total

@@ -213,3 +213,72 @@ fn lagging_follower_catches_up_from_compacted_leader() {
     assert_eq!(lag.committed().len(), 131);
     assert_eq!(lag.log(), &[(1, 130)]);
 }
+
+fn snapshot_chunk(index: usize, offset: usize) -> Packet {
+    let bytes: Vec<_> = (0..index as u64)
+        .flat_map(|v| [1, v])
+        .flat_map(u64::to_le_bytes)
+        .collect();
+    let end = (offset + CHUNK).min(bytes.len());
+    packet(
+        1,
+        Rpc::InstallSnapshot {
+            index,
+            last_term: 1,
+            offset,
+            data: bytes[offset..end].to_vec(),
+            done: end == bytes.len(),
+        },
+    )
+}
+
+#[test]
+fn transfer_rejects_older_same_term_chunks() {
+    let mut n = Node::new(0, 3);
+    for (index, offset, stale) in [
+        (65, 0, false),
+        (130, 0, false),
+        (65, 0, true),
+        (130, 1024, false),
+        (65, 1024, true),
+    ] {
+        let reply = n.receive(snapshot_chunk(index, offset));
+        if stale {
+            assert!(reply.is_empty())
+        } else {
+            assert!(
+                matches!(reply[0].rpc,Rpc::Progress{index:i,offset:o} if i==index && o==offset+CHUNK)
+            );
+        }
+        assert!(n.committed().is_empty());
+    }
+    assert!(matches!(
+        n.receive(snapshot_chunk(130, 2048))[0].rpc,
+        Rpc::Ack(130)
+    ));
+    assert_eq!(n.snapshot().0, 130);
+    assert_eq!(n.committed().len(), 130);
+}
+
+#[test]
+fn transfer_clears_on_local_election() {
+    let mut n = Node::new(0, 3);
+    n.receive(snapshot_chunk(65, 0));
+    for _ in 0..9 {
+        n.tick();
+    }
+    assert_eq!(n.term(), 5);
+    let reply = n.receive(Packet {
+        term: 5,
+        from: 2,
+        ..snapshot_chunk(65, 1024)
+    });
+    assert!(matches!(
+        reply[0].rpc,
+        Rpc::Progress {
+            index: 65,
+            offset: 0
+        }
+    ));
+    assert!(n.committed().is_empty());
+}
