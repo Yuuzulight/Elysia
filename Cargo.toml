@@ -1,8 +1,8 @@
 [workspace]
-members = ["elysia-core","elysia-wasm"]
+members = ["elysia-core","elysia-wasm","elysia-ffi","elysia-cli"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 license-file = "LICENSE"

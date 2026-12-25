@@ -1,7 +1,7 @@
-# Elysia 0.1
+# Elysia 1.0.0
 
 A deterministic Rust laboratory for crash recovery, offline memory sync and consensus.
-Two workspace crates. Native std sync uses BLAKE3. The no-default-features core and Wasm remain dependency-free apart from workspace code. CPU only.
+Four workspace crates. Native std sync uses BLAKE3. The no-default-features core and Wasm remain dependency-free apart from workspace code. CPU only.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/dark.svg">
@@ -19,6 +19,32 @@ rustup target add wasm32-unknown-unknown
 cargo build -j 2 --release --target wasm32-unknown-unknown -p elysia-wasm
 node smoke.mjs
 ```
+
+## CLI and Mana
+
+Build with `cargo build --locked -j 2 -p elysia-cli -p elysia-ffi`. Run the binary from target/debug. Each command opens or creates a dedicated directory with a permanent unsigned device ID. Keys and values are unsigned 64-bit integers. Writes use system milliseconds. Missing gets and other errors exit nonzero.
+
+```sh
+elysia alice 1 put 7 42
+elysia alice 1 get 7
+elysia alice 1 scan 0 7
+elysia alice 1 status
+elysia alice 1 del 7
+elysia alice 1 scan
+```
+
+Scan lists live key/value pairs in ascending order with optional inclusive bounds. Status shows device and live count. Set ELYSIA_KEY in both environments to the same random 32 bytes encoded as 64 hex digits before networking.
+
+```sh
+# Terminal one holds the exclusive directory lock until stopped
+elysia alice 1 serve 127.0.0.1:9100
+# Terminal two initiates one bidirectional delta exchange
+elysia bob 2 sync 127.0.0.1:9100
+```
+
+Serve handles one session at a time. Append `--once` for a single attempt. Use numeric socket addresses. Stop the service before opening its directory locally. Neither interface schedules compaction, so WAL usage can grow.
+
+Link the native shared or static library using [include/elysia.h](include/elysia.h). The opaque handle uses the same Peer storage as the CLI. Serialize calls and initialize outputs as documented. Read get output only on success. Scan buffers outlive the handle and must be released with elysia_buffer_free. An unwinding Rust panic returns ELYSIA_PANIC. Invalid foreign pointers, ownership violations and aborts remain outside this guarantee. Close and reopen after I/O errors or panics.
 
 ## Native TCP sync (Milestone 2)
 
