@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 208">
+<rect width="840" height="208" rx="16" fill="#101b30"/>
+<path d="M212 50V74H628V50M144 120V98H696V120M420 74V120" fill="none" stroke="#7196bb" stroke-width="2"/>
+<g font-family="system-ui,sans-serif" text-anchor="middle" font-size="18" fill="#eef4ff">
+<text x="212" y="38">Native host + disk</text><text x="628" y="38">Wasm studio</text>
+<g transform="translate(144 120)"><rect x="-122" width="244" height="68" rx="10" fill="#17404c"/><text y="27" font-weight="bold">Storage</text><text y="50" font-size="15">WAL / sorted runs</text></g>
+<g transform="translate(420 120)"><rect x="-122" width="244" height="68" rx="10" fill="#17404c"/><text y="27" font-weight="bold">Offline sync</text><text y="50" font-size="15">HLC / Merkle buckets</text></g>
+<g transform="translate(696 120)"><rect x="-122" width="244" height="68" rx="10" fill="#17404c"/><text y="27" font-weight="bold">Raft</text><text y="50" font-size="15">Ticks / snapshots</text></g>
+</g></svg>

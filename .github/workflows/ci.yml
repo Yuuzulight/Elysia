@@ -1,0 +1,17 @@
+name: Rust
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: cargo fmt --check
+      - run: cargo clippy -j 2 --all-targets -- -D warnings
+      - run: cargo test --locked -j 2 -- --test-threads=2
+      - run: rustup target add wasm32-unknown-unknown
+      - run: cargo build --locked -j 2 --release --target wasm32-unknown-unknown -p elysia-wasm
+      - run: node smoke.mjs

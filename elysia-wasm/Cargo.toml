@@ -1,0 +1,11 @@
+[package]
+name = "elysia-wasm"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+elysia-core = { path = "../elysia-core", default-features = false }

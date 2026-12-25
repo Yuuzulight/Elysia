@@ -1,0 +1,9 @@
+[package]
+name = "elysia-core"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[features]
+default = ["std"]
+std = []
