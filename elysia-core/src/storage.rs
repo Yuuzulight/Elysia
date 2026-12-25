@@ -88,32 +88,64 @@ impl Table {
         }
     }
     pub fn encode(&self) -> Vec<u8> {
-        frame(
-            &self
-                .rows
-                .iter()
-                .flat_map(|(&k, &v)| record(k, v))
-                .collect::<Vec<_>>(),
-        )
+        // Index entries are (first key, byte offset), both little-endian u64.
+        let mut image = Vec::new();
+        let mut index = Vec::new();
+        let mut block = Vec::new();
+        for (i, (&k, &v)) in self.rows.iter().enumerate() {
+            if i % 64 == 0 {
+                if !block.is_empty() {
+                    image.extend(frame(&block));
+                    block.clear();
+                }
+                index.extend(k.to_le_bytes());
+                index.extend((image.len() as u64).to_le_bytes());
+            }
+            block.extend(record(k, v));
+        }
+        if !block.is_empty() {
+            image.extend(frame(&block));
+        }
+        image.extend(frame(&self.bloom.to_le_bytes()));
+        image.extend(frame(&index));
+        image.extend(frame(b"ELYSST01"));
+        image
     }
     pub fn parse(bytes: &[u8]) -> Result<Self, Corrupt> {
-        let (outer, n) = scan(bytes)?;
-        if outer.len() != 1 || n != bytes.len() {
+        let (blocks, n) = scan(bytes)?;
+        let [data @ .., bloom, index, footer] = blocks.as_slice() else {
             return Err(Corrupt);
-        }
-        let (rows, n) = scan(outer[0])?;
-        if n != outer[0].len() {
+        };
+        if n != bytes.len() || *footer != b"ELYSST01" || index.len() != 16 * data.len() {
             return Err(Corrupt);
         }
         let mut map = MemTable::new();
-        for row in rows {
-            let (k, v) = decode(row)?;
-            if map.last_key_value().is_some_and(|(&last, _)| last >= k) {
+        let mut offset = 0u64;
+        for (block, entry) in data.iter().zip(index.as_chunks::<16>().0) {
+            let (rows, end) = scan(block)?;
+            if end != block.len()
+                || rows.is_empty()
+                || rows.len() > 64
+                || entry[8..] != offset.to_le_bytes()
+            {
                 return Err(Corrupt);
             }
-            map.insert(k, v);
+            offset += block.len() as u64 + 12;
+            for (i, row) in rows.iter().enumerate() {
+                let (k, v) = decode(row)?;
+                if (i == 0 && entry[..8] != k.to_le_bytes())
+                    || map.last_key_value().is_some_and(|(&last, _)| last >= k)
+                {
+                    return Err(Corrupt);
+                }
+                map.insert(k, v);
+            }
         }
-        Ok(Self::new(map))
+        let table = Self::new(map);
+        if *bloom != table.bloom.to_le_bytes() {
+            return Err(Corrupt);
+        }
+        Ok(table)
     }
     /// Oldest first. Retain deletion markers.
     pub fn compact(tables: &[Self]) -> Self {
@@ -125,76 +157,7 @@ impl Table {
     }
 }
 #[cfg(feature = "std")]
-mod disk {
-    use super::*;
-    use std::{
-        fs::{File, OpenOptions},
-        io::{Error, ErrorKind, Read, Result, Write},
-        path::Path,
-    };
-    pub struct Store {
-        file: File,
-        mem: MemTable,
-        runs: Vec<Table>,
-        failed: bool,
-    }
-    impl Store {
-        /// Single writer. The WAL remains authoritative across flushes.
-        pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-            let mut file = OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .truncate(false)
-                .open(path)?;
-            file.try_lock()?;
-            let mut b = Vec::new();
-            file.read_to_end(&mut b)?;
-            let bad = |_| Error::from(ErrorKind::InvalidData);
-            let (rows, n) = scan(&b).map_err(bad)?;
-            let mut mem = MemTable::new();
-            for r in rows {
-                let (k, v) = decode(r).map_err(bad)?;
-                mem.insert(k, v);
-            }
-            if n < b.len() {
-                file.set_len(n as u64)?;
-                file.sync_all()?
-            }
-            std::io::Seek::seek(&mut file, std::io::SeekFrom::End(0))?;
-            Ok(Self {
-                file,
-                mem,
-                runs: Vec::new(),
-                failed: false,
-            })
-        }
-        pub fn write(&mut self, k: u64, v: Option<u64>) -> Result<()> {
-            if self.failed {
-                return Err(Error::other("reopen after failed append"));
-            }
-            self.failed = true;
-            self.file.write_all(&record(k, v))?;
-            self.file.sync_all()?;
-            self.mem.insert(k, v);
-            self.failed = false;
-            Ok(())
-        }
-        pub fn get(&self, k: u64) -> Option<u64> {
-            self.mem
-                .get(&k)
-                .copied()
-                .or_else(|| self.runs.iter().rev().find_map(|t| t.lookup(k)))
-                .flatten()
-        }
-        pub fn flush(&mut self) {
-            self.runs.push(Table::new(core::mem::take(&mut self.mem)))
-        }
-        pub fn compact(&mut self) {
-            self.runs = vec![Table::compact(&self.runs)]
-        }
-    }
-}
+mod disk;
 #[cfg(feature = "std")]
 pub use disk::Store;
 #[test]
