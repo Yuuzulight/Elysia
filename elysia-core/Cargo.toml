@@ -6,4 +6,7 @@ license-file.workspace = true
 
 [features]
 default = ["std"]
-std = []
+std = ["dep:blake3"]
+
+[dependencies]
+blake3 = { version = "1.8.9", default-features = false, features = ["pure"], optional = true }
