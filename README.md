@@ -1,7 +1,7 @@
 # Elysia 1.0.0
 
 A deterministic Rust laboratory for crash recovery, offline memory sync and consensus.
-Four workspace crates. Native std sync uses BLAKE3. The no-default-features core and Wasm remain dependency-free apart from workspace code. CPU only.
+Four workspace crates. Native std sync uses BLAKE3, ChaCha20-Poly1305 and OS randomness. The no-default-features core and Wasm remain dependency-free apart from workspace code. CPU only.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/dark.svg">
@@ -48,7 +48,11 @@ Link the native shared or static library using [include/elysia.h](include/elysia
 
 ## Native TCP sync (Milestone 2)
 
-Open one Peer per dedicated Store directory with a permanent unique device ID. Both hosts supply the same random 32-byte secret. Pass None only on trusted isolated networks. Keyed BLAKE3 authenticates individual frames without encryption or replay protection. Use a protected network such as Tailscale for remote access.
+Open one Peer per dedicated Store directory with a permanent unique device ID. Both hosts supply the same random 32-byte secret. Keyed peers require v2 and reject v1 without fallback. Upgrade both ends together. Explicit None on both ends retains unauthenticated plaintext v1 with CRC32 only for trusted isolated networks.
+
+Each side generates a fresh 32-byte OS challenge. Role-specific keyed BLAKE3 proofs cover both ordered challenges including magic, version and roles. Separate labels derive a session key and independent directional keys. ChaCha20-Poly1305 encrypts every payload including Hello. Each direction starts at sequence zero and requires the exact next number. The nonce is four zero bytes followed by the little-endian u64 sequence. The connection fails closed before using u64::MAX or on any protocol or randomness error.
+
+The secret authenticates group membership. Any holder can claim any device ID. There is no forward secrecy, so later key disclosure exposes recorded sessions. Message types, sizes and timing remain visible. Storage is not encrypted by sync. Restrict network access to limit connection exhaustion and keep secrets outside the database.
 
 ```rust
 use elysia_core::peer::Peer;
@@ -69,7 +73,7 @@ fn client(addr: SocketAddr, secret: [u8; 32], now_ms: u64) -> std::io::Result<()
 }
 ```
 
-Bind the listener to a reachable interface and repeat serve_once for successive connections. Each connection exchanges Hello IDs, then runs Summary → DeltaRequest → DeltaBatch → Ack in each direction. Summaries list every key and its winning (physical milliseconds, logical counter, device ID). Only newer or missing edits travel in batches. Stats counts edits, excluding metadata. Frames use ELYS, version 1, message type, authentication flag, little-endian u32 payload length, payload, little-endian CRC32 over header and payload, then an optional 32-byte tag over all preceding bytes.
+Bind the listener to a reachable interface and repeat serve_once for successive connections. Each connection exchanges Hello IDs, then runs Summary → DeltaRequest → DeltaBatch → Ack in each direction. Summaries list every key and its winning (physical milliseconds, logical counter, device ID). Only newer or missing edits travel in batches. Stats counts edits, excluding metadata. The authenticated v2 header contains ELYS, version 2, type, direction (1 client to server, 0 reverse), u64 sequence and u32 payload length in little-endian order. Ciphertext and a 16-byte tag follow.
 
 The 8 MiB payload limit permits 204,600 keys including retained tombstones (41 bytes each). Each commit rewrites a checksummed SYNC snapshot before applying Store writes and acknowledging. Reopen Peer after I/O errors to repair interrupted writes. Retry dropped sessions, as directions commit separately. First open imports existing live Store values at clock zero. Thereafter write exclusively through Peer. Raw Store writes bypass version tracking. Loopback tests cover the protocol. LAN and Tailscale deployment remain untested.
 
