@@ -4,7 +4,10 @@ permissions:
   contents: read
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -14,6 +17,15 @@ jobs:
       - run: cargo check --locked -j 2 -p elysia-core --no-default-features
       - run: cargo clippy --workspace --locked -j 2 --all-targets -- -D warnings
       - run: cargo test --workspace --locked -j 2 -- --test-threads=2
+      - name: C ABI smoke (MSVC)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: call elysia-ffi\tests\smoke.cmd
+      - name: C ABI smoke (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude elysia-ffi/tests/c_smoke.c -Ltarget/debug -lelysia_ffi -Wl,-rpath,"$PWD/target/debug" -o target/debug/c_smoke
+          target/debug/c_smoke target/debug/smoke-db
       - run: rustup target add wasm32-unknown-unknown
       - run: cargo build --locked -j 2 --release --target wasm32-unknown-unknown -p elysia-wasm
       - run: node smoke.mjs

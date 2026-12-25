@@ -1,5 +1,5 @@
 [workspace]
-members = ["elysia-core","elysia-wasm","elysia-ffi","elysia-cli"]
+members = ["elysia-core","elysia-wasm","elysia-ffi","elysia-cli","elysia-bench"]
 resolver = "2"
 
 [workspace.package]

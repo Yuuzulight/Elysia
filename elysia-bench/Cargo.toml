@@ -1,0 +1,9 @@
+[package]
+name = "elysia-bench"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish = false
+
+[dependencies]
+elysia-core = { path = "../elysia-core" }
