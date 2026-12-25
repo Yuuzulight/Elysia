@@ -10,9 +10,10 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo fmt --check
+      - run: cargo build --locked -j 2 -p elysia-cli -p elysia-ffi
       - run: cargo check --locked -j 2 -p elysia-core --no-default-features
-      - run: cargo clippy -j 2 --all-targets -- -D warnings
-      - run: cargo test --locked -j 2 -- --test-threads=2
+      - run: cargo clippy --workspace --locked -j 2 --all-targets -- -D warnings
+      - run: cargo test --workspace --locked -j 2 -- --test-threads=2
       - run: rustup target add wasm32-unknown-unknown
       - run: cargo build --locked -j 2 --release --target wasm32-unknown-unknown -p elysia-wasm
       - run: node smoke.mjs

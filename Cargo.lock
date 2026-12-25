@@ -56,15 +56,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "elysia-cli"
+version = "1.0.0"
+dependencies = [
+ "elysia-core",
+]
+
+[[package]]
 name = "elysia-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "blake3",
 ]
 
 [[package]]
+name = "elysia-ffi"
+version = "1.0.0"
+dependencies = [
+ "elysia-core",
+]
+
+[[package]]
 name = "elysia-wasm"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "elysia-core",
 ]

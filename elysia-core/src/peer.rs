@@ -117,6 +117,15 @@ pub struct Peer {
     failed: bool,
 }
 impl Peer {
+    /// Live rows in ascending key order, including the maximum key.
+    pub fn live(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.rows
+            .iter()
+            .filter_map(|(&k, e)| (!e.deleted).then_some((k, e.value)))
+    }
+    pub fn needs_reopen(&self) -> bool {
+        self.failed
+    }
     pub fn open(path: impl AsRef<Path>, id: u64, key: Secret) -> Result<Self> {
         let store = Store::open(path)?;
         let mut p = Self {

@@ -1,0 +1,12 @@
+[package]
+name = "elysia-cli"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+elysia-core = { path = "../elysia-core" }
+
+[[bin]]
+name = "elysia"
+path = "src/main.rs"
