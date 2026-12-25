@@ -107,3 +107,32 @@ Three node triples give role (0 down, 1 follower, 2 candidate, 3 leader), term a
 | 8 | reconcile | 0, 0, milliseconds |
 
 Source available under [Mashiron-1.0](LICENSE). Retain the [NOTICE](NOTICE).
+
+## Benchmarks
+
+Run `cargo run --release -p elysia-bench -j 2`. One CPU-only run on an AMD Ryzen 7 5800X
+(8 cores), Windows 11 Home build 26300, rustc 1.99.0, using the local temporary directory:
+
+| Workload | Measured result |
+| --- | ---: |
+| Sequential writes | 453.69 ops/s |
+| Random writes | 456.11 ops/s |
+| Present lookup p50 / p99 | 0 / 100 ns |
+| Absent Bloom rejection p50 / p99 | 100 / 100 ns |
+| Two flushes combined | 38.641 ms |
+| One compaction | 13.8695 ms |
+| Encrypted v2 delta / full sync | 4,651 / 5,690 bytes |
+
+Each write pass inserts keys 0 through 255 into a fresh store with a WAL sync per write.
+Random order uses a seed-42 Fisher-Yates shuffle. A separate store flushes two batches
+of 16 consecutive keys and compacts them together. Each lookup distribution uses 10,000
+individually timed in-memory reads cycling over 32 keys, with nearest-rank percentiles.
+The absent set excludes false positives using the current Bloom bit calculation.
+The 0 ns median means the timer did not advance between reads of the clock.
+Timer granularity and overhead limit both distributions. These are single-run observations.
+
+A loopback relay counts TCP payload bytes in both directions including authentication,
+summaries, requests, encrypted batches and acknowledgements. After an unmeasured initial
+64-key sync, the sender changes one value and syncs to the previous replica, then sends
+the same state to an empty replica. The benchmark checks transferred edit counts and
+replica equality. Network headers and retransmissions are excluded.

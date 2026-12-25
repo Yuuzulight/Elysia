@@ -120,6 +120,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "elysia-bench"
+version = "1.0.0"
+dependencies = [
+ "elysia-core",
+]
+
+[[package]]
 name = "elysia-cli"
 version = "1.0.0"
 dependencies = [
