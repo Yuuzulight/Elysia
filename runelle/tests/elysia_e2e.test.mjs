@@ -172,3 +172,70 @@ test('sim and jepsen CLI pass invariants', () => {
   const jepOut = runCli(['jepsen', '328', '1000', '--mem']);
   assert.match(jepOut, /^jepsen ok seed=328 ticks=1000 completed=\d+ durable=0 elapsed_ms=\d+$/);
 });
+
+test('Studio zero-import WASM matches smoke.mjs assertions and edge cases', () => {
+  const wasmPath = path.resolve(__dirname, '../target/elysia_wasm.wasm');
+  const mod = new WebAssembly.Module(fs.readFileSync(wasmPath));
+  assert.deepEqual(WebAssembly.Module.imports(mod), []);
+  const { memory, reset, step } = new WebAssembly.Instance(mod).exports;
+  const initMemBytes = memory.buffer.byteLength;
+
+  reset(1);
+  function call(...args) {
+    const ptr = step(...args);
+    assert.ok(ptr);
+    return new Uint32Array(memory.buffer, ptr, 13);
+  }
+  for (let i = 0; i < 15; i++) call(0);
+  assert.equal(call(5, 0, 42)[0], 3);
+  for (let i = 0; i < 6; i++) call(0);
+  assert.equal(call(6, 0, 42, 1)[8], 1);
+  assert.deepEqual([...call(8).slice(9)], [1, 42, 1, 42]);
+
+  function electionTrace(rate) {
+    reset(1);
+    if (rate === 100) call(4, rate, 0, 0);
+    else if (rate !== undefined) assert.equal(step(4, rate, 0, 0), 0);
+    // Copy each view before the next step reuses the output buffer.
+    return Array.from({ length: 24 }, () => [...call(0)]);
+  }
+  const control = electionTrace();
+  assert.equal(control.at(-1)[0], 3);
+  for (const rate of [101, 0xffffffff]) {
+    assert.deepEqual(electionTrace(rate), control);
+  }
+  for (const state of electionTrace(100)) {
+    for (const role of [0, 3, 6]) assert.notEqual(state[role], 3);
+  }
+
+  // Verify lazy initialization when step() is called before reset().
+  const lazyInst = new WebAssembly.Instance(mod).exports;
+  const lazyPtr = lazyInst.step(0, 0, 0, 0);
+  assert.ok(lazyPtr);
+  assert.deepEqual([...new Uint32Array(lazyInst.memory.buffer, lazyPtr, 13)], control[0]);
+
+  // Invalid ops / out-of-range indices return 0 without corrupting state.
+  assert.equal(step(1, 3, 0, 0), 0);
+  assert.equal(step(2, -1, 0, 0), 0);
+  assert.equal(step(5, 3, 99, 0), 0);
+  assert.equal(step(6, 2, 1, 1), 0);
+  assert.equal(step(7, -1, 0, 1), 0);
+  assert.equal(step(9, 0, 0, 0), 0);
+  assert.equal(step(0xffffffff, 0, 0, 0), 0);
+
+  // Fault injection, kill/restart, partition, tombstone sync, and zero memory growth.
+  reset(7);
+  call(4, 25, 1, 0);
+  for (let i = 0; i < 120; i++) call(0);
+  call(1, 0, 0, 0);
+  assert.equal(step(5, 0, 123, 0), 0);
+  assert.equal(call(2, 0, 0, 0)[0], 1);
+  call(3, 1, 0, 0);
+  call(0);
+  call(3, 0, 0, 0);
+  call(6, 0, 0xabcdef01, 5);
+  assert.deepEqual([...call(8, 0, 0, 6).slice(9)], [1, 0xabcdef01, 1, 0xabcdef01]);
+  call(7, 1, 0, 10);
+  assert.deepEqual([...call(8, 0, 0, 11).slice(9)], [0, 0, 0, 0]);
+  assert.equal(memory.buffer.byteLength, initMemBytes);
+});

@@ -1,0 +1,949 @@
+// Elysia Studio Simulator — 100% Pure Stage-4 Runelle -> Zero-Import wasm32
+// Wire-compatible with elysia-wasm/src/lib.rs (reset + step ops 0..=8).
+// Uses zero imports, zero heap allocations after first init, and overflow-safe
+// 32-bit arithmetic (compatible with checked signed Int32 trapping in wasm32).
+module studio_wasm
+
+const ROOT_HANDLE_SLOT: Int = 1
+const INIT_MAGIC: Int = 0x454c5953
+
+// Fixed layout inside single immortal root handle (words 0..TOTAL_WORDS-1).
+// Words 0..12 (bytes 0..51) are the 13 little-endian u32 output words returned by step().
+const S_SEED_LO: Int = 13
+const S_SEED_HI: Int = 14
+const S_PART: Int = 15
+const S_DROP: Int = 16
+const S_REORDER: Int = 17
+const S_QLEN: Int = 18
+const S_BLEN: Int = 19
+const S_POOL_TOP: Int = 20
+const S_HIST_LEN: Int = 21
+const S_LEAD_LEN: Int = 22
+const S_MAGIC: Int = 23
+// 4 scratch words for LCG byte multiply (words 24..27)
+const S_SCR_A: Int = 24
+const S_SCR_B: Int = 26
+
+// 2 sync devices (key 0 only via Studio ABI), 16 words each (words 28..59).
+const DEV_BASE: Int = 28
+const DEV_WORDS: Int = 16
+const D_ID: Int = 0
+const D_CLK_MS_LO: Int = 1
+const D_CLK_MS_HI: Int = 2
+const D_CLK_CTR_LO: Int = 3
+const D_CLK_CTR_HI: Int = 4
+const D_PRESENT: Int = 5
+const D_R_MS_LO: Int = 6
+const D_R_MS_HI: Int = 7
+const D_R_CTR_LO: Int = 8
+const D_R_CTR_HI: Int = 9
+const D_R_DEV_LO: Int = 10
+const D_R_DEV_HI: Int = 11
+const D_R_DEL: Int = 12
+const D_R_VAL_LO: Int = 13
+const D_R_VAL_HI: Int = 14
+
+// 3 Raft nodes: live state + latest persisted checkpoint (WAL tail).
+const MAX_HIST: Int = 256
+const HIST_WORDS: Int = 1024 // MAX_HIST * 4 (term_lo, term_hi, val_lo, val_hi)
+const NODE_HDR_WORDS: Int = 22
+const NODE_WAL_HDR_WORDS: Int = 9
+const NODE_HIST_OFF: Int = 22
+const NODE_WAL_OFF: Int = 1046 // NODE_HDR_WORDS + HIST_WORDS
+const NODE_WAL_HIST_OFF: Int = 1055 // NODE_WAL_OFF + NODE_WAL_HDR_WORDS
+const NODE_WORDS: Int = 2079 // NODE_WAL_HIST_OFF + HIST_WORDS
+const NODE_BASE: Int = 60 // ends at 60 + 3 * 2079 = 6297
+
+const N_ALIVE: Int = 0
+const N_TERM_LO: Int = 1
+const N_TERM_HI: Int = 2
+const N_HAS_VOTE: Int = 3
+const N_VOTE: Int = 4
+const N_ROLE: Int = 5
+const N_ELAP_LO: Int = 6
+const N_ELAP_HI: Int = 7
+const N_HIST_LEN: Int = 8
+const N_COMMIT: Int = 9
+const N_SNAP_IDX: Int = 10
+const N_SNAP_TLO: Int = 11
+const N_SNAP_THI: Int = 12
+const N_MAT0: Int = 13
+const N_MAT1: Int = 14
+const N_MAT2: Int = 15
+const N_OFF0: Int = 16
+const N_OFF1: Int = 17
+const N_OFF2: Int = 18
+
+const W_TERM_LO: Int = 0
+const W_TERM_HI: Int = 1
+const W_HAS_VOTE: Int = 2
+const W_VOTE: Int = 3
+const W_COMMIT: Int = 4
+const W_SNAP_IDX: Int = 5
+const W_SNAP_TLO: Int = 6
+const W_SNAP_THI: Int = 7
+const W_HIST_LEN: Int = 8
+
+// Global committed history prefix for invariant checking (words 6297..7320).
+const SIM_HIST_BASE: Int = 6297
+
+// Elected leader per term table: 256 entries * 3 words (term_lo, term_hi, leader_id).
+const MAX_LEADERS: Int = 256
+const LEAD_BASE: Int = 7321 // ends at 8089
+
+// Packet queue, delivery batch, and pool free-stack (160 slots each).
+const MAX_POOL: Int = 160
+const Q_BASE: Int = 8089 // ends at 8249
+const B_BASE: Int = 8249 // ends at 8409
+const PFREE_BASE: Int = 8409 // ends at 8569
+
+// Packet pool: each packet has 10 header words + up to MAX_HIST entries (1024 words).
+const PKT_HDR_WORDS: Int = 10
+const PKT_WORDS: Int = 1034
+const POOL_BASE: Int = 8569
+const TOTAL_WORDS: Int = 174009 // POOL_BASE + MAX_POOL * PKT_WORDS
+const ROOT_BYTES: Int = 696036 // TOTAL_WORDS * 4 (fits in initial 1 MiB Wasm memory)
+
+const RF_ROLE_FOLLOWER: Int = 0
+const RF_ROLE_CANDIDATE: Int = 1
+const RF_ROLE_LEADER: Int = 2
+
+const RF_RPC_VOTE: Int = 0
+const RF_RPC_GRANTED: Int = 1
+const RF_RPC_APPEND: Int = 2
+const RF_RPC_ACK: Int = 5
+
+const P_FROM: Int = 0
+const P_TO: Int = 1
+const P_TERM_LO: Int = 2
+const P_TERM_HI: Int = 3
+const P_KIND: Int = 4
+const P_A: Int = 5
+const P_B: Int = 6
+const P_CLO: Int = 7
+const P_CHI: Int = 8
+const P_SCNT: Int = 9
+const P_DATA: Int = 10
+
+// --- Overflow-safe unsigned 32/64-bit helpers ---
+
+fn u32_add(a: Int, b: Int) -> Int {
+  let lo = (a & 65535) + (b & 65535)
+  let hi = (shr(a, 16) + shr(b, 16) + shr(lo, 16)) & 65535
+  return (hi << 16) | (lo & 65535)
+}
+
+fn u32_cmp(a: Int, b: Int) -> Int {
+  let au = a ^ 0x80000000
+  let bu = b ^ 0x80000000
+  if au < bu { return -1 }
+  if au > bu { return 1 }
+  return 0
+}
+
+fn u64_cmp(alo: Int, ahi: Int, blo: Int, bhi: Int) -> Int {
+  let ch = u32_cmp(ahi, bhi)
+  if ch != 0 { return ch }
+  return u32_cmp(alo, blo)
+}
+
+fn u32_mod(x: Int, m: Int) -> Int {
+  if x >= 0 { return x % m }
+  let r_pos = (x & 0x7fffffff) % m
+  let r_top = ((0x7fffffff % m) + 1) % m
+  return (r_pos + r_top) % m
+}
+
+fn u64_mod3(lo: Int, hi: Int) -> Int {
+  return (u32_mod(lo, 3) + u32_mod(hi, 3)) % 3
+}
+
+fn u64_inc_word(ctx: Int, lo_idx: Int, hi_idx: Int) -> Int {
+  let lo = r4_get32(ctx, lo_idx)
+  let hi = r4_get32(ctx, hi_idx)
+  if lo == -1 {
+    if hi == -1 { return abort(1) }
+    r4_set32(ctx, lo_idx, 0)
+    r4_set32(ctx, hi_idx, u32_add(hi, 1))
+  } else {
+    r4_set32(ctx, lo_idx, u32_add(lo, 1))
+  }
+  return 0
+}
+
+// Multiplier 6364136223846793005 = 0x5851f42d4c957f2d in little-endian bytes.
+fn lcg_mul_byte(idx: Int) -> Int {
+  if idx == 0 { return 0x2d }
+  if idx == 1 { return 0x7f }
+  if idx == 2 { return 0x95 }
+  if idx == 3 { return 0x4c }
+  if idx == 4 { return 0x2d }
+  if idx == 5 { return 0xf4 }
+  if idx == 6 { return 0x51 }
+  return 0x58
+}
+
+// Exact match for Rust: seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1); (seed >> 32) as u32
+fn sim_random(ctx: Int) -> Int {
+  let slo = r4_get32(ctx, S_SEED_LO)
+  let shi = r4_get32(ctx, S_SEED_HI)
+  r4_set32(ctx, S_SCR_A, slo)
+  r4_set32(ctx, S_SCR_A + 1, shi)
+  let base_a = S_SCR_A * 4
+  let base_b = S_SCR_B * 4
+  let mut carry = 0
+  let mut k = 0
+  while k < 8 {
+    let mut acc = carry
+    let mut i = 0
+    while i <= k {
+      acc = acc + (r4_get8(ctx, base_a + i) * lcg_mul_byte(k - i))
+      i = i + 1
+    }
+    if k == 0 { acc = acc + 1 }
+    r4_set8(ctx, base_b + k, acc & 255)
+    carry = shr(acc, 8)
+    k = k + 1
+  }
+  let nlo = r4_get32(ctx, S_SCR_B)
+  let nhi = r4_get32(ctx, S_SCR_B + 1)
+  r4_set32(ctx, S_SEED_LO, nlo)
+  r4_set32(ctx, S_SEED_HI, nhi)
+  return nhi
+}
+
+// --- Indexing helpers ---
+
+fn node_base(i: Int) -> Int {
+  return NODE_BASE + i * NODE_WORDS
+}
+
+fn dev_base(i: Int) -> Int {
+  return DEV_BASE + i * DEV_WORDS
+}
+
+fn pkt_base(pid: Int) -> Int {
+  return POOL_BASE + pid * PKT_WORDS
+}
+
+fn copy_words(ctx: Int, dst_w: Int, src_w: Int, count: Int) -> Int {
+  if count <= 0 { return 0 }
+  return r4_copy(ctx, dst_w * 4, ctx, src_w * 4, count * 4)
+}
+
+fn entries_eq(ctx: Int, a_w: Int, b_w: Int, count: Int) -> Int {
+  let n = count * 4
+  let mut i = 0
+  while i < n {
+    if r4_get32(ctx, a_w + i) != r4_get32(ctx, b_w + i) { return 0 }
+    i = i + 1
+  }
+  return 1
+}
+
+// --- Packet pool ---
+
+fn pkt_alloc(ctx: Int) -> Int {
+  let top = r4_get32(ctx, S_POOL_TOP)
+  if top <= 0 { return abort(1) }
+  let ntop = top - 1
+  r4_set32(ctx, S_POOL_TOP, ntop)
+  return r4_get32(ctx, PFREE_BASE + ntop)
+}
+
+fn pkt_free(ctx: Int, pid: Int) -> Int {
+  let top = r4_get32(ctx, S_POOL_TOP)
+  if top >= MAX_POOL { return abort(1) }
+  r4_set32(ctx, PFREE_BASE + top, pid)
+  r4_set32(ctx, S_POOL_TOP, top + 1)
+  return 0
+}
+
+fn q_push(ctx: Int, pid: Int) -> Int {
+  let ql = r4_get32(ctx, S_QLEN)
+  if ql >= MAX_POOL { return abort(1) }
+  r4_set32(ctx, Q_BASE + ql, pid)
+  r4_set32(ctx, S_QLEN, ql + 1)
+  return 0
+}
+
+fn pkt_emit(ctx: Int, from: Int, to: Int, tlo: Int, thi: Int, kind: Int, a: Int, b: Int) -> Int {
+  let pid = pkt_alloc(ctx)
+  let pb = pkt_base(pid)
+  r4_set32(ctx, pb + P_FROM, from)
+  r4_set32(ctx, pb + P_TO, to)
+  r4_set32(ctx, pb + P_TERM_LO, tlo)
+  r4_set32(ctx, pb + P_TERM_HI, thi)
+  r4_set32(ctx, pb + P_KIND, kind)
+  r4_set32(ctx, pb + P_A, a)
+  r4_set32(ctx, pb + P_B, b)
+  r4_set32(ctx, pb + P_CLO, 0)
+  r4_set32(ctx, pb + P_CHI, 0)
+  r4_set32(ctx, pb + P_SCNT, 0)
+  return pid
+}
+
+// --- Raft Node & Persistence ---
+
+fn node_persist(ctx: Int, i: Int) -> Int {
+  let nb = node_base(i)
+  if r4_get32(ctx, nb + N_ALIVE) == 0 { return 0 }
+  let wb = nb + NODE_WAL_OFF
+  r4_set32(ctx, wb + W_TERM_LO, r4_get32(ctx, nb + N_TERM_LO))
+  r4_set32(ctx, wb + W_TERM_HI, r4_get32(ctx, nb + N_TERM_HI))
+  r4_set32(ctx, wb + W_HAS_VOTE, r4_get32(ctx, nb + N_HAS_VOTE))
+  r4_set32(ctx, wb + W_VOTE, r4_get32(ctx, nb + N_VOTE))
+  r4_set32(ctx, wb + W_COMMIT, r4_get32(ctx, nb + N_COMMIT))
+  r4_set32(ctx, wb + W_SNAP_IDX, r4_get32(ctx, nb + N_SNAP_IDX))
+  r4_set32(ctx, wb + W_SNAP_TLO, r4_get32(ctx, nb + N_SNAP_TLO))
+  r4_set32(ctx, wb + W_SNAP_THI, r4_get32(ctx, nb + N_SNAP_THI))
+  let hlen = r4_get32(ctx, nb + N_HIST_LEN)
+  r4_set32(ctx, wb + W_HIST_LEN, hlen)
+  if hlen > 0 {
+    copy_words(ctx, nb + NODE_WAL_HIST_OFF, nb + NODE_HIST_OFF, hlen * 4)
+  }
+  return 0
+}
+
+fn node_kill(ctx: Int, i: Int) -> Int {
+  let nb = node_base(i)
+  r4_set32(ctx, nb + N_ALIVE, 0)
+  return 0
+}
+
+fn node_restart(ctx: Int, i: Int) -> Int {
+  let nb = node_base(i)
+  let wb = nb + NODE_WAL_OFF
+  r4_set32(ctx, nb + N_ALIVE, 1)
+  r4_set32(ctx, nb + N_TERM_LO, r4_get32(ctx, wb + W_TERM_LO))
+  r4_set32(ctx, nb + N_TERM_HI, r4_get32(ctx, wb + W_TERM_HI))
+  r4_set32(ctx, nb + N_HAS_VOTE, r4_get32(ctx, wb + W_HAS_VOTE))
+  r4_set32(ctx, nb + N_VOTE, r4_get32(ctx, wb + W_VOTE))
+  r4_set32(ctx, nb + N_ROLE, RF_ROLE_FOLLOWER)
+  r4_set32(ctx, nb + N_ELAP_LO, 0)
+  r4_set32(ctx, nb + N_ELAP_HI, 0)
+  let hlen = r4_get32(ctx, wb + W_HIST_LEN)
+  r4_set32(ctx, nb + N_HIST_LEN, hlen)
+  r4_set32(ctx, nb + N_COMMIT, r4_get32(ctx, wb + W_COMMIT))
+  r4_set32(ctx, nb + N_SNAP_IDX, r4_get32(ctx, wb + W_SNAP_IDX))
+  r4_set32(ctx, nb + N_SNAP_TLO, r4_get32(ctx, wb + W_SNAP_TLO))
+  r4_set32(ctx, nb + N_SNAP_THI, r4_get32(ctx, wb + W_SNAP_THI))
+  r4_set32(ctx, nb + N_MAT0, 0)
+  r4_set32(ctx, nb + N_MAT1, 0)
+  r4_set32(ctx, nb + N_MAT2, 0)
+  r4_set32(ctx, nb + N_OFF0, 0)
+  r4_set32(ctx, nb + N_OFF1, 0)
+  r4_set32(ctx, nb + N_OFF2, 0)
+  if hlen > 0 {
+    copy_words(ctx, nb + NODE_HIST_OFF, nb + NODE_WAL_HIST_OFF, hlen * 4)
+  }
+  return 0
+}
+
+fn node_heartbeat(ctx: Int, id: Int) -> Int {
+  let nb = node_base(id)
+  let tlo = r4_get32(ctx, nb + N_TERM_LO)
+  let thi = r4_get32(ctx, nb + N_TERM_HI)
+  let sidx = r4_get32(ctx, nb + N_SNAP_IDX)
+  let stlo = r4_get32(ctx, nb + N_SNAP_TLO)
+  let sthi = r4_get32(ctx, nb + N_SNAP_THI)
+  let commit = r4_get32(ctx, nb + N_COMMIT)
+  let hlen = r4_get32(ctx, nb + N_HIST_LEN)
+  let scnt = hlen - sidx
+  let mut i = 0
+  while i < 3 {
+    if i != id {
+      let pid = pkt_emit(ctx, id, i, tlo, thi, RF_RPC_APPEND, sidx, commit)
+      let pb = pkt_base(pid)
+      r4_set32(ctx, pb + P_CLO, stlo)
+      r4_set32(ctx, pb + P_CHI, sthi)
+      r4_set32(ctx, pb + P_SCNT, scnt)
+      if scnt > 0 {
+        copy_words(ctx, pb + P_DATA, nb + NODE_HIST_OFF + sidx * 4, scnt * 4)
+      }
+      q_push(ctx, pid)
+    }
+    i = i + 1
+  }
+  return 0
+}
+
+fn node_tick(ctx: Int, id: Int) -> Int {
+  let nb = node_base(id)
+  if r4_get32(ctx, nb + N_ROLE) == RF_ROLE_LEADER {
+    return node_heartbeat(ctx, id)
+  }
+  u64_inc_word(ctx, nb + N_ELAP_LO, nb + N_ELAP_HI)
+  let tlo = r4_get32(ctx, nb + N_TERM_LO)
+  let thi = r4_get32(ctx, nb + N_TERM_HI)
+  let thresh = 6 + 3 * ((id + u64_mod3(tlo, thi)) % 3)
+  let elo = r4_get32(ctx, nb + N_ELAP_LO)
+  let ehi = r4_get32(ctx, nb + N_ELAP_HI)
+  if u64_cmp(elo, ehi, thresh, 0) < 0 {
+    return 0
+  }
+  u64_inc_word(ctx, nb + N_TERM_LO, nb + N_TERM_HI)
+  let ntlo = r4_get32(ctx, nb + N_TERM_LO)
+  let nthi = r4_get32(ctx, nb + N_TERM_HI)
+  r4_set32(ctx, nb + N_ELAP_LO, 0)
+  r4_set32(ctx, nb + N_ELAP_HI, 0)
+  r4_set32(ctx, nb + N_HAS_VOTE, 1)
+  r4_set32(ctx, nb + N_VOTE, id)
+  r4_set32(ctx, nb + N_ROLE, RF_ROLE_CANDIDATE)
+  r4_set32(ctx, nb + N_MAT0, 0)
+  r4_set32(ctx, nb + N_MAT1, 0)
+  r4_set32(ctx, nb + N_MAT2, 0)
+  r4_set32(ctx, nb + N_MAT0 + id, 1)
+
+  let hlen = r4_get32(ctx, nb + N_HIST_LEN)
+  let mut ltlo = 0
+  let mut lthi = 0
+  if hlen > 0 {
+    let lw = nb + NODE_HIST_OFF + (hlen - 1) * 4
+    ltlo = r4_get32(ctx, lw)
+    lthi = r4_get32(ctx, lw + 1)
+  }
+  let mut i = 0
+  while i < 3 {
+    if i != id {
+      let pid = pkt_emit(ctx, id, i, ntlo, nthi, RF_RPC_VOTE, hlen, 0)
+      let pb = pkt_base(pid)
+      r4_set32(ctx, pb + P_CLO, ltlo)
+      r4_set32(ctx, pb + P_CHI, lthi)
+      q_push(ctx, pid)
+    }
+    i = i + 1
+  }
+  return 0
+}
+
+fn median3(a: Int, b: Int, c: Int) -> Int {
+  let mut x = a
+  let mut y = b
+  let mut z = c
+  if x > y { let t = x; x = y; y = t }
+  if y > z { let t = y; y = z; z = t }
+  if x > y { let t = x; x = y; y = t }
+  return y
+}
+
+fn node_receive(ctx: Int, id: Int, pid: Int) -> Int {
+  let nb = node_base(id)
+  let pb = pkt_base(pid)
+  let from = r4_get32(ctx, pb + P_FROM)
+  let ptlo = r4_get32(ctx, pb + P_TERM_LO)
+  let pthi = r4_get32(ctx, pb + P_TERM_HI)
+  let mtlo = r4_get32(ctx, nb + N_TERM_LO)
+  let mthi = r4_get32(ctx, nb + N_TERM_HI)
+
+  let tcmp = u64_cmp(ptlo, pthi, mtlo, mthi)
+  if tcmp < 0 {
+    q_push(ctx, pkt_emit(ctx, id, from, mtlo, mthi, RF_RPC_ACK, 0, 0))
+    return 0
+  }
+  if tcmp > 0 {
+    r4_set32(ctx, nb + N_TERM_LO, ptlo)
+    r4_set32(ctx, nb + N_TERM_HI, pthi)
+    r4_set32(ctx, nb + N_HAS_VOTE, 0)
+    r4_set32(ctx, nb + N_VOTE, 0)
+    r4_set32(ctx, nb + N_ROLE, RF_ROLE_FOLLOWER)
+  }
+
+  let cur_tlo = r4_get32(ctx, nb + N_TERM_LO)
+  let cur_thi = r4_get32(ctx, nb + N_TERM_HI)
+  let kind = r4_get32(ctx, pb + P_KIND)
+  let hlen = r4_get32(ctx, nb + N_HIST_LEN)
+  let commit = r4_get32(ctx, nb + N_COMMIT)
+
+  if kind == RF_RPC_VOTE {
+    let ctlo = r4_get32(ctx, pb + P_CLO)
+    let cthi = r4_get32(ctx, pb + P_CHI)
+    let clen = r4_get32(ctx, pb + P_A)
+    let mut ltlo = 0
+    let mut lthi = 0
+    if hlen > 0 {
+      let lw = nb + NODE_HIST_OFF + (hlen - 1) * 4
+      ltlo = r4_get32(ctx, lw)
+      lthi = r4_get32(ctx, lw + 1)
+    }
+    let lcmp = u64_cmp(ctlo, cthi, ltlo, lthi)
+    let up_to_date = (lcmp > 0 || (lcmp == 0 && clen >= hlen))
+    let can_vote = (r4_get32(ctx, nb + N_HAS_VOTE) == 0 || r4_get32(ctx, nb + N_VOTE) == from)
+    if up_to_date != 0 && can_vote != 0 {
+      r4_set32(ctx, nb + N_HAS_VOTE, 1)
+      r4_set32(ctx, nb + N_VOTE, from)
+      r4_set32(ctx, nb + N_ELAP_LO, 0)
+      r4_set32(ctx, nb + N_ELAP_HI, 0)
+      q_push(ctx, pkt_emit(ctx, id, from, cur_tlo, cur_thi, RF_RPC_GRANTED, 0, 0))
+    }
+    return 0
+  }
+
+  if kind == RF_RPC_GRANTED {
+    if r4_get32(ctx, nb + N_ROLE) == RF_ROLE_CANDIDATE {
+      r4_set32(ctx, nb + N_MAT0 + from, 1)
+      let votes = r4_get32(ctx, nb + N_MAT0) + r4_get32(ctx, nb + N_MAT1) + r4_get32(ctx, nb + N_MAT2)
+      if votes > 1 {
+        r4_set32(ctx, nb + N_OFF0, 0)
+        r4_set32(ctx, nb + N_OFF1, 0)
+        r4_set32(ctx, nb + N_OFF2, 0)
+        r4_set32(ctx, nb + N_ROLE, RF_ROLE_LEADER)
+        r4_set32(ctx, nb + N_MAT0, 0)
+        r4_set32(ctx, nb + N_MAT1, 0)
+        r4_set32(ctx, nb + N_MAT2, 0)
+        r4_set32(ctx, nb + N_MAT0 + id, hlen)
+        node_heartbeat(ctx, id)
+      }
+    }
+    return 0
+  }
+
+  if kind == RF_RPC_APPEND {
+    let base = r4_get32(ctx, pb + P_A)
+    let pcommit = r4_get32(ctx, pb + P_B)
+    let btlo = r4_get32(ctx, pb + P_CLO)
+    let bthi = r4_get32(ctx, pb + P_CHI)
+    let scnt = r4_get32(ctx, pb + P_SCNT)
+    r4_set32(ctx, nb + N_ROLE, RF_ROLE_FOLLOWER)
+    r4_set32(ctx, nb + N_ELAP_LO, 0)
+    r4_set32(ctx, nb + N_ELAP_HI, 0)
+    if base > hlen { return 0 }
+    if base > 0 {
+      let bw = nb + NODE_HIST_OFF + (base - 1) * 4
+      if r4_get32(ctx, bw) != btlo || r4_get32(ctx, bw + 1) != bthi { return 0 }
+    }
+    if pcommit < base || (pcommit - base) > scnt { return 0 }
+    let protected = if commit > base { commit - base } else { 0 }
+    if protected > scnt { return 0 }
+    if protected > 0 && entries_eq(ctx, nb + NODE_HIST_OFF + base * 4, pb + P_DATA, protected) == 0 {
+      return 0
+    }
+    let new_len = base + scnt
+    if new_len > MAX_HIST { return abort(1) }
+    let mut same = 0
+    if (hlen - base) >= scnt {
+      if scnt == 0 || entries_eq(ctx, nb + NODE_HIST_OFF + base * 4, pb + P_DATA, scnt) != 0 {
+        same = 1
+      }
+    }
+    if same == 0 {
+      if scnt > 0 {
+        copy_words(ctx, nb + NODE_HIST_OFF + base * 4, pb + P_DATA, scnt * 4)
+      }
+      r4_set32(ctx, nb + N_HIST_LEN, new_len)
+    }
+    if pcommit > commit { r4_set32(ctx, nb + N_COMMIT, pcommit) }
+    q_push(ctx, pkt_emit(ctx, id, from, cur_tlo, cur_thi, RF_RPC_ACK, new_len, 0))
+    return 0
+  }
+
+  if kind == RF_RPC_ACK {
+    if r4_get32(ctx, nb + N_ROLE) == RF_ROLE_LEADER {
+      let ack_idx = r4_get32(ctx, pb + P_A)
+      if ack_idx > r4_get32(ctx, nb + N_MAT0 + from) {
+        r4_set32(ctx, nb + N_MAT0 + from, ack_idx)
+      }
+      let q = median3(r4_get32(ctx, nb + N_MAT0), r4_get32(ctx, nb + N_MAT1), r4_get32(ctx, nb + N_MAT2))
+      if q > commit {
+        let qw = nb + NODE_HIST_OFF + (q - 1) * 4
+        if r4_get32(ctx, qw) == cur_tlo && r4_get32(ctx, qw + 1) == cur_thi {
+          r4_set32(ctx, nb + N_COMMIT, q)
+        }
+      }
+    }
+    return 0
+  }
+
+  return 0
+}
+
+fn node_propose(ctx: Int, id: Int, val_lo: Int) -> Int {
+  let nb = node_base(id)
+  if r4_get32(ctx, nb + N_ALIVE) == 0 { return 0 }
+  if r4_get32(ctx, nb + N_ROLE) != RF_ROLE_LEADER { return 0 }
+  let hlen = r4_get32(ctx, nb + N_HIST_LEN)
+  if hlen >= MAX_HIST { return abort(1) }
+  let ew = nb + NODE_HIST_OFF + hlen * 4
+  r4_set32(ctx, ew, r4_get32(ctx, nb + N_TERM_LO))
+  r4_set32(ctx, ew + 1, r4_get32(ctx, nb + N_TERM_HI))
+  r4_set32(ctx, ew + 2, val_lo)
+  r4_set32(ctx, ew + 3, 0)
+  let nlen = hlen + 1
+  r4_set32(ctx, nb + N_HIST_LEN, nlen)
+  r4_set32(ctx, nb + N_MAT0 + id, nlen)
+  node_persist(ctx, id)
+  return nlen
+}
+
+// --- HLC Device Sync (key 0) ---
+
+fn hlc_cmp(ams_lo: Int, ams_hi: Int, actr_lo: Int, actr_hi: Int,
+           bms_lo: Int, bms_hi: Int, bctr_lo: Int, bctr_hi: Int) -> Int {
+  let cm = u64_cmp(ams_lo, ams_hi, bms_lo, bms_hi)
+  if cm != 0 { return cm }
+  return u64_cmp(actr_lo, actr_hi, bctr_lo, bctr_hi)
+}
+
+fn dev_clk_tick(ctx: Int, db: Int, now_lo: Int, now_hi: Int,
+                rms_lo: Int, rms_hi: Int, rctr_lo: Int, rctr_hi: Int) -> Int {
+  let cms_lo = r4_get32(ctx, db + D_CLK_MS_LO)
+  let cms_hi = r4_get32(ctx, db + D_CLK_MS_HI)
+  let cctr_lo = r4_get32(ctx, db + D_CLK_CTR_LO)
+  let cctr_hi = r4_get32(ctx, db + D_CLK_CTR_HI)
+  let mut hi_ms_lo = cms_lo
+  let mut hi_ms_hi = cms_hi
+  let mut hi_ctr_lo = cctr_lo
+  let mut hi_ctr_hi = cctr_hi
+  if hlc_cmp(rms_lo, rms_hi, rctr_lo, rctr_hi, cms_lo, cms_hi, cctr_lo, cctr_hi) > 0 {
+    hi_ms_lo = rms_lo
+    hi_ms_hi = rms_hi
+    hi_ctr_lo = rctr_lo
+    hi_ctr_hi = rctr_hi
+  }
+  if u64_cmp(now_lo, now_hi, hi_ms_lo, hi_ms_hi) > 0 {
+    r4_set32(ctx, db + D_CLK_MS_LO, now_lo)
+    r4_set32(ctx, db + D_CLK_MS_HI, now_hi)
+    r4_set32(ctx, db + D_CLK_CTR_LO, 0)
+    r4_set32(ctx, db + D_CLK_CTR_HI, 0)
+  } else {
+    r4_set32(ctx, db + D_CLK_MS_LO, hi_ms_lo)
+    r4_set32(ctx, db + D_CLK_MS_HI, hi_ms_hi)
+    r4_set32(ctx, db + D_CLK_CTR_LO, hi_ctr_lo)
+    r4_set32(ctx, db + D_CLK_CTR_HI, hi_ctr_hi)
+    u64_inc_word(ctx, db + D_CLK_CTR_LO, db + D_CLK_CTR_HI)
+  }
+  return 0
+}
+
+fn dev_edit_cmp(ctx: Int, ab: Int, bb: Int) -> Int {
+  let cc = hlc_cmp(
+    r4_get32(ctx, ab + D_R_MS_LO), r4_get32(ctx, ab + D_R_MS_HI),
+    r4_get32(ctx, ab + D_R_CTR_LO), r4_get32(ctx, ab + D_R_CTR_HI),
+    r4_get32(ctx, bb + D_R_MS_LO), r4_get32(ctx, bb + D_R_MS_HI),
+    r4_get32(ctx, bb + D_R_CTR_LO), r4_get32(ctx, bb + D_R_CTR_HI)
+  )
+  if cc != 0 { return cc }
+  let cd = u64_cmp(
+    r4_get32(ctx, ab + D_R_DEV_LO), r4_get32(ctx, ab + D_R_DEV_HI),
+    r4_get32(ctx, bb + D_R_DEV_LO), r4_get32(ctx, bb + D_R_DEV_HI)
+  )
+  if cd != 0 { return cd }
+  let da = r4_get32(ctx, ab + D_R_DEL)
+  let db = r4_get32(ctx, bb + D_R_DEL)
+  if da < db { return -1 }
+  if da > db { return 1 }
+  return u64_cmp(
+    r4_get32(ctx, ab + D_R_VAL_LO), r4_get32(ctx, ab + D_R_VAL_HI),
+    r4_get32(ctx, bb + D_R_VAL_LO), r4_get32(ctx, bb + D_R_VAL_HI)
+  )
+}
+
+fn dev_rows_eq(ctx: Int, ab: Int, bb: Int) -> Int {
+  let ap = r4_get32(ctx, ab + D_PRESENT)
+  let bp = r4_get32(ctx, bb + D_PRESENT)
+  if ap != bp { return 0 }
+  if ap == 0 { return 1 }
+  let mut k = D_R_MS_LO
+  while k <= D_R_VAL_HI {
+    if r4_get32(ctx, ab + k) != r4_get32(ctx, bb + k) { return 0 }
+    k = k + 1
+  }
+  return 1
+}
+
+fn dev_edit(ctx: Int, dev_idx: Int, now_lo: Int, deleted: Int, val_lo: Int) -> Int {
+  let db = dev_base(dev_idx)
+  dev_clk_tick(ctx, db, now_lo, 0, 0, 0, 0, 0)
+  r4_set32(ctx, db + D_PRESENT, 1)
+  r4_set32(ctx, db + D_R_MS_LO, r4_get32(ctx, db + D_CLK_MS_LO))
+  r4_set32(ctx, db + D_R_MS_HI, r4_get32(ctx, db + D_CLK_MS_HI))
+  r4_set32(ctx, db + D_R_CTR_LO, r4_get32(ctx, db + D_CLK_CTR_LO))
+  r4_set32(ctx, db + D_R_CTR_HI, r4_get32(ctx, db + D_CLK_CTR_HI))
+  r4_set32(ctx, db + D_R_DEV_LO, r4_get32(ctx, db + D_ID))
+  r4_set32(ctx, db + D_R_DEV_HI, 0)
+  r4_set32(ctx, db + D_R_DEL, deleted)
+  if deleted != 0 {
+    r4_set32(ctx, db + D_R_VAL_LO, 0)
+  } else {
+    r4_set32(ctx, db + D_R_VAL_LO, val_lo)
+  }
+  r4_set32(ctx, db + D_R_VAL_HI, 0)
+  return 0
+}
+
+fn sim_sync(ctx: Int, now_lo: Int) -> Int {
+  let a = dev_base(0)
+  let b = dev_base(1)
+  if dev_rows_eq(ctx, a, b) != 0 { return 0 }
+  let ap = r4_get32(ctx, a + D_PRESENT)
+  let bp = r4_get32(ctx, b + D_PRESENT)
+  let mut take_a = 0
+  let mut take_b = 0
+  if ap == 0 && bp != 0 {
+    take_a = 1
+  } else if bp == 0 && ap != 0 {
+    take_b = 1
+  } else {
+    let cmp = dev_edit_cmp(ctx, a, b)
+    if cmp < 0 { take_a = 1 }
+    else if cmp > 0 { take_b = 1 }
+  }
+  if take_a != 0 {
+    dev_clk_tick(
+      ctx, a, now_lo, 0,
+      r4_get32(ctx, b + D_R_MS_LO), r4_get32(ctx, b + D_R_MS_HI),
+      r4_get32(ctx, b + D_R_CTR_LO), r4_get32(ctx, b + D_R_CTR_HI)
+    )
+    r4_set32(ctx, a + D_PRESENT, 1)
+    copy_words(ctx, a + D_R_MS_LO, b + D_R_MS_LO, 9)
+  }
+  if take_b != 0 {
+    dev_clk_tick(
+      ctx, b, now_lo, 0,
+      r4_get32(ctx, a + D_R_MS_LO), r4_get32(ctx, a + D_R_MS_HI),
+      r4_get32(ctx, a + D_R_CTR_LO), r4_get32(ctx, a + D_R_CTR_HI)
+    )
+    r4_set32(ctx, b + D_PRESENT, 1)
+    copy_words(ctx, b + D_R_MS_LO, a + D_R_MS_LO, 9)
+  }
+  if dev_rows_eq(ctx, a, b) == 0 { return abort(1) }
+  return 0
+}
+
+// --- Simulation Tick & Invariant Verification ---
+
+fn check_leader_term(ctx: Int, tlo: Int, thi: Int, id: Int) -> Int {
+  let n = r4_get32(ctx, S_LEAD_LEN)
+  let mut i = 0
+  while i < n {
+    let lb = LEAD_BASE + i * 3
+    if r4_get32(ctx, lb) == tlo && r4_get32(ctx, lb + 1) == thi {
+      if r4_get32(ctx, lb + 2) != id { return abort(1) }
+      return 0
+    }
+    i = i + 1
+  }
+  if n >= MAX_LEADERS { return abort(1) }
+  let lb = LEAD_BASE + n * 3
+  r4_set32(ctx, lb, tlo)
+  r4_set32(ctx, lb + 1, thi)
+  r4_set32(ctx, lb + 2, id)
+  r4_set32(ctx, S_LEAD_LEN, n + 1)
+  return 0
+}
+
+fn sim_tick(ctx: Int) -> Int {
+  let mut i = 0
+  while i < 3 {
+    let nb = node_base(i)
+    if r4_get32(ctx, nb + N_ALIVE) != 0 {
+      node_tick(ctx, i)
+      node_persist(ctx, i)
+    }
+    i = i + 1
+  }
+
+  let ql = r4_get32(ctx, S_QLEN)
+  if ql > 0 {
+    copy_words(ctx, B_BASE, Q_BASE, ql)
+  }
+  r4_set32(ctx, S_BLEN, ql)
+  r4_set32(ctx, S_QLEN, 0)
+
+  let part = r4_get32(ctx, S_PART)
+  let drop_pct = r4_get32(ctx, S_DROP)
+  let reorder = r4_get32(ctx, S_REORDER)
+
+  while r4_get32(ctx, S_BLEN) > 0 {
+    let blen = r4_get32(ctx, S_BLEN)
+    let j = if reorder != 0 { u32_mod(sim_random(ctx), blen) } else { blen - 1 }
+    let pid = r4_get32(ctx, B_BASE + j)
+    let nblen = blen - 1
+    if j < nblen {
+      r4_set32(ctx, B_BASE + j, r4_get32(ctx, B_BASE + nblen))
+    }
+    r4_set32(ctx, S_BLEN, nblen)
+
+    let pb = pkt_base(pid)
+    let from = r4_get32(ctx, pb + P_FROM)
+    let to = r4_get32(ctx, pb + P_TO)
+    let split = ((shr(part, to) ^ shr(part, from)) & 1) != 0
+    if split != 0 {
+      pkt_free(ctx, pid)
+    } else if u32_mod(sim_random(ctx), 100) < drop_pct {
+      pkt_free(ctx, pid)
+    } else {
+      let nb = node_base(to)
+      if r4_get32(ctx, nb + N_ALIVE) != 0 {
+        node_receive(ctx, to, pid)
+        node_persist(ctx, to)
+      }
+      pkt_free(ctx, pid)
+    }
+  }
+
+  // Verify election safety and append-only committed prefix across all alive nodes.
+  let mut hlen = r4_get32(ctx, S_HIST_LEN)
+  i = 0
+  while i < 3 {
+    let nb = node_base(i)
+    if r4_get32(ctx, nb + N_ALIVE) != 0 {
+      if r4_get32(ctx, nb + N_ROLE) == RF_ROLE_LEADER {
+        check_leader_term(ctx, r4_get32(ctx, nb + N_TERM_LO), r4_get32(ctx, nb + N_TERM_HI), i)
+      }
+      let clen = r4_get32(ctx, nb + N_COMMIT)
+      let min_l = if hlen < clen { hlen } else { clen }
+      if min_l > 0 && entries_eq(ctx, SIM_HIST_BASE, nb + NODE_HIST_OFF, min_l) == 0 {
+        return abort(1)
+      }
+      if clen > hlen {
+        copy_words(ctx, SIM_HIST_BASE, nb + NODE_HIST_OFF, clen * 4)
+        hlen = clen
+        r4_set32(ctx, S_HIST_LEN, hlen)
+      }
+    }
+    i = i + 1
+  }
+  return 0
+}
+
+// --- Initialization & Zero-Leak Singleton Handle Management ---
+
+fn sim_init(ctx: Int, seed: Int) -> Int {
+  let mut w = 0
+  while w < 13 {
+    r4_set32(ctx, w, 0)
+    w = w + 1
+  }
+  r4_set32(ctx, S_SEED_LO, seed)
+  r4_set32(ctx, S_SEED_HI, 0)
+  r4_set32(ctx, S_PART, 0)
+  r4_set32(ctx, S_DROP, 0)
+  r4_set32(ctx, S_REORDER, 0)
+  r4_set32(ctx, S_QLEN, 0)
+  r4_set32(ctx, S_BLEN, 0)
+  r4_set32(ctx, S_HIST_LEN, 0)
+  r4_set32(ctx, S_LEAD_LEN, 0)
+  r4_set32(ctx, S_MAGIC, INIT_MAGIC)
+
+  // Initialize free packet pool stack.
+  let mut i = 0
+  while i < MAX_POOL {
+    r4_set32(ctx, PFREE_BASE + i, MAX_POOL - 1 - i)
+    i = i + 1
+  }
+  r4_set32(ctx, S_POOL_TOP, MAX_POOL)
+
+  // Initialize 2 sync devices.
+  i = 0
+  while i < 2 {
+    let db = dev_base(i)
+    let mut k = 0
+    while k < DEV_WORDS {
+      r4_set32(ctx, db + k, 0)
+      k = k + 1
+    }
+    r4_set32(ctx, db + D_ID, i)
+    i = i + 1
+  }
+
+  // Initialize 3 Raft nodes and persist their initial checkpoints.
+  i = 0
+  while i < 3 {
+    let nb = node_base(i)
+    let mut k = 0
+    while k < NODE_HDR_WORDS {
+      r4_set32(ctx, nb + k, 0)
+      k = k + 1
+    }
+    r4_set32(ctx, nb + N_ALIVE, 1)
+    r4_set32(ctx, nb + N_ROLE, RF_ROLE_FOLLOWER)
+    node_persist(ctx, i)
+    i = i + 1
+  }
+  return 0
+}
+
+// Returns the single immortal root handle (slot 1). Uses a 0-byte probe
+// (advances bump heap by 0 bytes and reuses slot 2) to detect first call.
+fn ensure_ctx(default_seed: Int) -> Int {
+  let probe = r4_alloc(0)
+  if (probe & 131071) == ROOT_HANDLE_SLOT {
+    let ctx = r4_realloc(probe, ROOT_BYTES)
+    sim_init(ctx, default_seed)
+    return ctx
+  }
+  r4_free(probe)
+  let root_h = (1 << 17) | ROOT_HANDLE_SLOT
+  if r4_get32(root_h, S_MAGIC) != INIT_MAGIC { return abort(1) }
+  return root_h
+}
+
+fn write_output(ctx: Int) -> Int {
+  let mut w = 0
+  let mut j = 0
+  while j < 3 {
+    let nb = node_base(j)
+    if r4_get32(ctx, nb + N_ALIVE) == 0 {
+      r4_set32(ctx, w, 0)
+      r4_set32(ctx, w + 1, 0)
+      r4_set32(ctx, w + 2, 0)
+    } else {
+      r4_set32(ctx, w, 1 + r4_get32(ctx, nb + N_ROLE))
+      r4_set32(ctx, w + 1, r4_get32(ctx, nb + N_TERM_LO))
+      r4_set32(ctx, w + 2, r4_get32(ctx, nb + N_COMMIT))
+    }
+    w = w + 3
+    j = j + 1
+  }
+  j = 0
+  while j < 2 {
+    let db = dev_base(j)
+    if r4_get32(ctx, db + D_PRESENT) != 0 && r4_get32(ctx, db + D_R_DEL) == 0 {
+      r4_set32(ctx, w, 1)
+      r4_set32(ctx, w + 1, r4_get32(ctx, db + D_R_VAL_LO))
+    } else {
+      r4_set32(ctx, w, 0)
+      r4_set32(ctx, w + 1, 0)
+    }
+    w = w + 2
+    j = j + 1
+  }
+  return r4_wasm_ptr(ctx)
+}
+
+export fn reset(seed: Int) -> Int {
+  let ctx = ensure_ctx(seed)
+  sim_init(ctx, seed)
+  return 0
+}
+
+export fn step(op: Int, a: Int, b: Int, c: Int) -> Int {
+  let ctx = ensure_ctx(1)
+  if op == 0 {
+    sim_tick(ctx)
+  } else if op == 1 {
+    if a < 0 || a >= 3 { return 0 }
+    node_kill(ctx, a)
+  } else if op == 2 {
+    if a < 0 || a >= 3 { return 0 }
+    node_restart(ctx, a)
+  } else if op == 3 {
+    r4_set32(ctx, S_PART, a)
+  } else if op == 4 {
+    if a < 0 || a > 100 { return 0 }
+    r4_set32(ctx, S_DROP, a)
+    r4_set32(ctx, S_REORDER, if b != 0 { 1 } else { 0 })
+  } else if op == 5 {
+    if a < 0 || a >= 3 { return 0 }
+    if node_propose(ctx, a, b) == 0 { return 0 }
+  } else if op == 6 || op == 7 {
+    if a < 0 || a >= 2 { return 0 }
+    dev_edit(ctx, a, c, if op == 6 { 0 } else { 1 }, b)
+  } else if op == 8 {
+    sim_sync(ctx, c)
+  } else {
+    return 0
+  }
+  return write_output(ctx)
+}

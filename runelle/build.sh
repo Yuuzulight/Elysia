@@ -22,6 +22,8 @@ elif [[ "${1:-}" == "--check" ]]; then
   MODE="check"
 elif [[ "${1:-}" == "--ffi-test" ]]; then
   MODE="ffi"
+elif [[ "${1:-}" == "--wasm" ]]; then
+  MODE="wasm"
 fi
 
 mkdir -p "$OUT_DIR"
@@ -46,10 +48,18 @@ APP_LIBS=(
 )
 
 if [[ "$MODE" == "check" ]]; then
-  for f in "${APP_LIBS[@]}" "$ROOT/src/main.runelle" "$ROOT/tests/unit_test.runelle"; do
+  for f in "${APP_LIBS[@]}" "$ROOT/src/main.runelle" "$ROOT/src/studio_wasm.runelle" "$ROOT/tests/unit_test.runelle"; do
     "$BIN_DIR/runelle" check "$f"
   done
   "$BIN_DIR/runelle-pkg" resolve "$ROOT"
+  exit 0
+fi
+
+if [[ "$MODE" == "wasm" ]]; then
+  echo "[wasm] compiling $ROOT/src/studio_wasm.runelle via runellec4-wasm..."
+  "$BIN_DIR/runellec4-wasm" "$ROOT/src/studio_wasm.runelle" -o "$OUT_DIR/elysia_wasm.wasm"
+  test -s "$OUT_DIR/elysia_wasm.wasm"
+  echo "[wasm] OK: $OUT_DIR/elysia_wasm.wasm ($(wc -c < "$OUT_DIR/elysia_wasm.wasm") bytes)"
   exit 0
 fi
 

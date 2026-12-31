@@ -10,6 +10,7 @@
 #include <windows.h>
 #include <bcrypt.h>
 #include <direct.h>
+#include <errno.h>
 #include <io.h>
 #include <limits.h>
 #include <stdint.h>
@@ -272,10 +273,66 @@ static int el_raw_mkdir_p(const char *path) {
     return 0;
 }
 
-static int el_raw_dir_sync(const char *dir) {
 #if defined(_WIN32)
-    (void)dir;
-    return 0;
+static int el_win32_errno(DWORD err) {
+    switch (err) {
+        case ERROR_FILE_NOT_FOUND:
+        case ERROR_PATH_NOT_FOUND:
+            return ENOENT;
+        case ERROR_ACCESS_DENIED:
+        case ERROR_SHARING_VIOLATION:
+        case ERROR_LOCK_VIOLATION:
+            return EACCES;
+        case ERROR_ALREADY_EXISTS:
+        case ERROR_FILE_EXISTS:
+            return EEXIST;
+        case ERROR_INVALID_HANDLE:
+            return EBADF;
+        case ERROR_DISK_FULL:
+        case ERROR_HANDLE_DISK_FULL:
+            return ENOSPC;
+        default:
+            return EIO;
+    }
+}
+#endif
+
+static int el_raw_dir_sync(const char *dir) {
+    if (!dir || dir[0] == '\0') {
+        errno = EINVAL;
+        return -1;
+    }
+#if defined(_WIN32)
+    HANDLE h = CreateFileA(
+        dir,
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        errno = el_win32_errno(GetLastError());
+        return -1;
+    }
+    int rc = 0;
+    if (!FlushFileBuffers(h)) {
+        DWORD err = GetLastError();
+        /* Standard NTFS/FAT directory handles reject FlushFileBuffers without
+         * write/volume privileges; MoveFileExA(..., MOVEFILE_WRITE_THROUGH)
+         * provides the directory rename durability barrier on Windows. */
+        if (err != ERROR_ACCESS_DENIED &&
+            err != ERROR_INVALID_FUNCTION &&
+            err != ERROR_INVALID_PARAMETER &&
+            err != ERROR_INVALID_HANDLE) {
+            errno = el_win32_errno(err);
+            rc = -1;
+        }
+    }
+    int saved = errno;
+    CloseHandle(h);
+    errno = saved;
+    return rc;
 #else
     int fd = open(dir, O_RDONLY | O_DIRECTORY);
     if (fd < 0) return -1;
@@ -288,8 +345,26 @@ static int el_raw_dir_sync(const char *dir) {
 }
 
 static int el_raw_rename_atomic(const char *src, const char *dst) {
+    if (!src || !dst || src[0] == '\0' || dst[0] == '\0') {
+        errno = EINVAL;
+        return -1;
+    }
 #if defined(_WIN32)
-    return MoveFileExA(src, dst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) ? 0 : -1;
+    const DWORD flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        if (MoveFileExA(src, dst, flags)) {
+            return 0;
+        }
+        DWORD err = GetLastError();
+        if (err == ERROR_SHARING_VIOLATION && attempt < 3) {
+            Sleep(1U << attempt);
+            continue;
+        }
+        errno = el_win32_errno(err);
+        return -1;
+    }
+    errno = EIO;
+    return -1;
 #else
     return (rename(src, dst) == 0) ? 0 : -1;
 #endif
@@ -317,8 +392,21 @@ static int el_raw_write_all_fd(int fd, const uint8_t *data, size_t len) {
 }
 
 static int el_raw_fsync_fd(int fd) {
+    if (fd < 0) {
+        errno = EBADF;
+        return -1;
+    }
 #if defined(_WIN32)
-    return (_commit(fd) == 0) ? 0 : -1;
+    intptr_t osfh = _get_osfhandle(fd);
+    if (osfh == -1 || (HANDLE)osfh == INVALID_HANDLE_VALUE) {
+        errno = EBADF;
+        return -1;
+    }
+    if (!FlushFileBuffers((HANDLE)osfh)) {
+        errno = el_win32_errno(GetLastError());
+        return -1;
+    }
+    return 0;
 #else
     return (fsync(fd) == 0) ? 0 : -1;
 #endif
@@ -326,6 +414,10 @@ static int el_raw_fsync_fd(int fd) {
 
 static int el_raw_publish(const char *dir, const char *name, const uint8_t *data, size_t len,
                           const char *tmp_name, int excl) {
+    if (len > 0 && !data) {
+        errno = EINVAL;
+        return -1;
+    }
     char *tmp_path = el_path_join(dir, tmp_name);
     char *dst_path = el_path_join(dir, name);
     if (!tmp_path || !dst_path) {
@@ -348,19 +440,39 @@ static int el_raw_publish(const char *dir, const char *name, const uint8_t *data
         return -1;
     }
     int ok = (el_raw_write_all_fd(fd, data, len) == 0 && el_raw_fsync_fd(fd) == 0);
+    int saved = errno;
 #if defined(_WIN32)
-    if (_close(fd) != 0) ok = 0;
+    if (_close(fd) != 0) {
+        if (ok) saved = errno;
+        ok = 0;
+    }
 #else
-    if (close(fd) != 0) ok = 0;
+    if (close(fd) != 0) {
+        if (ok) saved = errno;
+        ok = 0;
+    }
 #endif
     if (!ok) {
+#if defined(_WIN32)
+        (void)_unlink(tmp_path);
+#else
+        (void)unlink(tmp_path);
+#endif
         free(tmp_path);
         free(dst_path);
+        errno = saved;
         return -1;
     }
     if (el_raw_rename_atomic(tmp_path, dst_path) != 0) {
+        saved = errno;
+#if defined(_WIN32)
+        (void)_unlink(tmp_path);
+#else
+        (void)unlink(tmp_path);
+#endif
         free(tmp_path);
         free(dst_path);
+        errno = saved;
         return -1;
     }
     int rc = el_raw_dir_sync(dir);
@@ -580,6 +692,10 @@ static int g_locks[EL_MAX_LOCKS];
 static uint8_t g_lock_used[EL_MAX_LOCKS];
 
 static int el_raw_flock_open(const char *lock_path) {
+    if (!lock_path || lock_path[0] == '\0') {
+        errno = EINVAL;
+        return -1;
+    }
     int slot = -1;
     for (int i = 1; i < EL_MAX_LOCKS; i++) {
         if (!g_lock_used[i]) {
@@ -592,13 +708,21 @@ static int el_raw_flock_open(const char *lock_path) {
     HANDLE h = CreateFileA(lock_path, GENERIC_READ | GENERIC_WRITE,
                            FILE_SHARE_READ | FILE_SHARE_WRITE,
                            NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) return -1;
+    if (h == INVALID_HANDLE_VALUE) {
+        errno = el_win32_errno(GetLastError());
+        return -1;
+    }
     OVERLAPPED ov;
     memset(&ov, 0, sizeof(ov));
     if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov)) {
         DWORD err = GetLastError();
         CloseHandle(h);
-        return (err == ERROR_LOCK_VIOLATION) ? 0 : -1;
+        if (err == ERROR_LOCK_VIOLATION) {
+            errno = EWOULDBLOCK;
+            return 0;
+        }
+        errno = el_win32_errno(err);
+        return -1;
     }
     g_locks[slot] = h;
     g_lock_used[slot] = 1;
@@ -619,19 +743,32 @@ static int el_raw_flock_open(const char *lock_path) {
 
 static int el_raw_flock_close(int slot) {
     if (slot <= 0 || slot >= EL_MAX_LOCKS || !g_lock_used[slot]) return -1;
+    int rc = 0;
 #if defined(_WIN32)
+    if (g_locks[slot] == NULL || g_locks[slot] == INVALID_HANDLE_VALUE) {
+        g_locks[slot] = NULL;
+        g_lock_used[slot] = 0;
+        errno = EBADF;
+        return -1;
+    }
     OVERLAPPED ov;
     memset(&ov, 0, sizeof(ov));
-    (void)UnlockFileEx(g_locks[slot], 0, 1, 0, &ov);
-    CloseHandle(g_locks[slot]);
+    if (!UnlockFileEx(g_locks[slot], 0, 1, 0, &ov)) {
+        errno = el_win32_errno(GetLastError());
+        rc = -1;
+    }
+    if (!CloseHandle(g_locks[slot])) {
+        if (rc == 0) errno = el_win32_errno(GetLastError());
+        rc = -1;
+    }
     g_locks[slot] = NULL;
 #else
     (void)flock(g_locks[slot], LOCK_UN);
-    close(g_locks[slot]);
+    if (close(g_locks[slot]) != 0) rc = -1;
     g_locks[slot] = -1;
 #endif
     g_lock_used[slot] = 0;
-    return 0;
+    return rc;
 }
 
 /* --- Append/Sync WAL FD Table --- */
@@ -641,6 +778,10 @@ static int g_wals[EL_MAX_WALS];
 static uint8_t g_wal_used[EL_MAX_WALS];
 
 static int el_raw_wal_open(const char *path, int do_trunc, uint64_t trunc_len) {
+    if (!path || path[0] == '\0') {
+        errno = EINVAL;
+        return -1;
+    }
     int slot = -1;
     for (int i = 1; i < EL_MAX_WALS; i++) {
         if (!g_wal_used[i]) {
@@ -650,29 +791,51 @@ static int el_raw_wal_open(const char *path, int do_trunc, uint64_t trunc_len) {
     }
     if (slot < 0) return -1;
 #if defined(_WIN32)
+    if (do_trunc && trunc_len > (uint64_t)INT64_MAX) {
+        errno = EINVAL;
+        return -1;
+    }
     int fd = _open(path, _O_RDWR | _O_BINARY, _S_IREAD | _S_IWRITE);
     if (fd < 0) return -1;
     if (do_trunc) {
-        if (_chsize_s(fd, (__int64)trunc_len) != 0 || el_raw_fsync_fd(fd) != 0) {
+        errno_t te = _chsize_s(fd, (__int64)trunc_len);
+        if (te != 0) {
             _close(fd);
+            errno = te;
+            return -1;
+        }
+        if (el_raw_fsync_fd(fd) != 0) {
+            int saved = errno;
+            _close(fd);
+            errno = saved;
             return -1;
         }
     }
     if (_lseeki64(fd, 0, SEEK_END) < 0) {
+        int saved = errno;
         _close(fd);
+        errno = saved;
         return -1;
     }
 #else
+    if (do_trunc && ((off_t)trunc_len < 0 || (uint64_t)(off_t)trunc_len != trunc_len)) {
+        errno = EINVAL;
+        return -1;
+    }
     int fd = open(path, O_RDWR, 0644);
     if (fd < 0) return -1;
     if (do_trunc) {
         if (ftruncate(fd, (off_t)trunc_len) != 0 || el_raw_fsync_fd(fd) != 0) {
+            int saved = errno;
             close(fd);
+            errno = saved;
             return -1;
         }
     }
     if (lseek(fd, 0, SEEK_END) < 0) {
+        int saved = errno;
         close(fd);
+        errno = saved;
         return -1;
     }
 #endif
