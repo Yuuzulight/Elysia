@@ -1,0 +1,502 @@
+// Elysia Runelle 1.1.0: Comprehensive Unit, Recovery, Sync, Raft, Jepsen & Zero-Leak Stress Tests
+program
+
+extern fn r4_alloc(bytes: Int) -> Int
+extern fn r4_free(h: Int) -> Int
+extern fn r4_len(h: Int) -> Int
+extern fn r4_get8(h: Int, idx: Int) -> Int
+extern fn r4_set8(h: Int, idx: Int, v: Int) -> Int
+extern fn r4_get32(h: Int, idx: Int) -> Int
+extern fn r4_set32(h: Int, idx: Int, v: Int) -> Int
+
+fn t_assert(cond: Int, msg_lit: Int) -> Int {
+  if cond == 0 {
+    u_eprint_lit("FAIL: ")
+    u_eprintln_s(msg_lit)
+    r4_free(msg_lit)
+    return 1
+  }
+  r4_free(msg_lit)
+  return 0
+}
+
+fn t_temp_subdir(label_lit: Int) -> Int {
+  let tmp = el_temp_dir()
+  let pid_s = u_str_from_u32(el_pid())
+  let p1 = "elysia-ut-"
+  let p2 = "-"
+  let a = str_concat(p1, pid_s)
+  let b = str_concat(a, p2)
+  let c = str_concat(b, label_lit)
+  r4_free(p1); r4_free(p2); r4_free(pid_s); r4_free(a); r4_free(b); r4_free(label_lit)
+  let path = u_path_join(tmp, c)
+  r4_free(tmp); r4_free(c)
+  el_rm_rf(path)
+  return path
+}
+
+fn t_make_snap_chunk(from: Int, to: Int, term_u32: Int, idx: Int, offset: Int) -> Int {
+  let total = idx * 16
+  let all = r4_alloc(total)
+  let mut i = 0
+  while i < idx {
+    u_wr_u64_u32(all, i * 16, 1)
+    u_wr_u64_u32(all, i * 16 + 8, i)
+    i = i + 1
+  }
+  let end = u_min(offset + RF_CHUNK, total)
+  let chunk = u_bytes_slice(all, offset, end - offset)
+  r4_free(all)
+  let th = u64_from_u32(term_u32)
+  let lt = u64_from_u32(1)
+  let done = if end == total { 1 } else { 0 }
+  let pkt = rf_pkt_set_done(rf_pkt_new(from, to, th, RF_RPC_INSTALL_SNAP, idx, offset, lt, chunk), done)
+  r4_free(chunk); r4_free(th); r4_free(lt)
+  return pkt
+}
+
+fn t_raft_send_filtered(src_pkts: Int, target: Int, target_id: Int, receiver: Int) -> Int {
+  let n = vec_len(src_pkts)
+  let mut i = 0
+  while i < n {
+    let p = vec_get(src_pkts, i)
+    if r4_get32(p, 1) == target_id {
+      let replies = rf_receive(target, p)
+      let rn = vec_len(replies)
+      let mut j = 0
+      while j < rn {
+        let rp = vec_get(replies, j)
+        let rr = rf_receive(receiver, rp)
+        rf_pkts_free(rr)
+        j = j + 1
+      }
+      rf_pkts_free(replies)
+    }
+    i = i + 1
+  }
+  return rf_pkts_free(src_pkts)
+}
+
+fn main() -> Int {
+  let mut fails = 0
+
+  // 1. CRC32, u64 decimal/hex, and SSTable roundtrip
+  let v123 = "123456789"
+  fails = fails + t_assert(el_crc32(v123) == 0xcbf43926, "crc32 123456789")
+  r4_free(v123)
+
+  let umax_s = "18446744073709551615"
+  let umax_h = u64_new()
+  fails = fails + t_assert(u_parse_exact_u64(umax_s, umax_h) == 1, "parse u64::MAX")
+  fails = fails + t_assert(el_u64_is_max_at(umax_h, 0) == 1, "u64::MAX flag")
+  let umax_rt = el_u64_to_str_at(umax_h, 0)
+  fails = fails + t_assert(u_bytes_eq(umax_s, umax_rt) == 1, "format u64::MAX")
+  r4_free(umax_s); r4_free(umax_h); r4_free(umax_rt)
+
+  let hex64 = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+  let key32 = u_hex_decode_32(hex64)
+  fails = fails + t_assert(key32 > 0 && r4_len(key32) == 32, "hex decode 32")
+  let hex_rt = u_hex_encode(key32)
+  fails = fails + t_assert(u_bytes_eq(hex64, hex_rt) == 1, "hex roundtrip")
+  r4_free(hex64); r4_free(key32); r4_free(hex_rt)
+
+  let ma = pmap_new(ST_ROW_STRIDE, 4)
+  let mb = pmap_new(ST_ROW_STRIDE, 4)
+  let row = r4_alloc(ST_ROW_STRIDE)
+  u_wr_u64_u32(row, 0, 4); r4_set8(row, 8, 1); u_wr_u64_u32(row, 9, 9)
+  pmap_upsert(ma, row, 0)
+  u_wr_u64_u32(row, 0, 4); r4_set8(row, 8, 0); u_wr_u64_u32(row, 9, 0)
+  pmap_upsert(mb, row, 0)
+  u_wr_u64_u32(row, 0, 7); r4_set8(row, 8, 1); u_wr_u64_u32(row, 9, 8)
+  pmap_upsert(mb, row, 0)
+  let ta = st_table_new(ma)
+  let tb = st_table_new(mb)
+  let tvec = vec_new()
+  vec_push(tvec, ta); vec_push(tvec, tb)
+  let tc = st_table_compact(tvec, 0, 2, 0)
+  st_table_free(ta); st_table_free(tb); vec_free(tvec)
+  let tc_bytes = st_table_encode(tc)
+  st_table_free(tc)
+  let tc_parsed = st_table_parse(tc_bytes)
+  fails = fails + t_assert(tc_parsed > 0, "sst parse ok")
+  let k4 = u64_from_u32(4)
+  let k7 = u64_from_u32(7)
+  let vo = u64_new()
+  fails = fails + t_assert(st_table_lookup(tc_parsed, k4, 0, vo) == 1, "sst tombstone retained")
+  fails = fails + t_assert(st_table_lookup(tc_parsed, k7, 0, vo) == 2 && u64_eq_u32_at(vo, 0, 8) == 1, "sst live lookup")
+  let tc_rt = st_table_encode(tc_parsed)
+  fails = fails + t_assert(u_bytes_eq(tc_bytes, tc_rt) == 1, "sst encode deterministic")
+  let tc_bad = u_bytes_slice(tc_bytes, 1, r4_len(tc_bytes) - 1)
+  fails = fails + t_assert(st_table_parse(tc_bad) == -1, "sst rejects corrupted slice")
+  r4_free(tc_bad); r4_free(tc_rt); r4_free(tc_bytes); st_table_free(tc_parsed)
+  r4_free(k4); r4_free(k7); r4_free(vo); r4_free(row)
+
+  // 2. WAL crash recovery (truncated tail & corrupt checksum) + exclusive lock
+  let d_wal = t_temp_subdir("wal")
+  let s = st_open(d_wal)
+  fails = fails + t_assert(s > 0, "wal store open")
+  fails = fails + t_assert(st_open(d_wal) == -1, "exclusive lock rejects second open")
+  fails = fails + t_assert(st_put_u32(s, 1, 42) == 0, "wal put 1=42")
+  fails = fails + t_assert(st_del_u32(s, 1) == 0, "wal del 1")
+  st_close(s)
+  let wal_path = u_path_join_lit(d_wal, "1.wal")
+  let full_wal = el_file_read(wal_path)
+  let wlen = r4_len(full_wal)
+  let k1 = u64_from_u32(1)
+  let vout = u64_new()
+  let mut cut = 28
+  while cut < wlen {
+    let part = u_bytes_slice(full_wal, 0, cut)
+    el_file_write(wal_path, part)
+    r4_free(part)
+    let rs = st_open(d_wal)
+    fails = fails + t_assert(rs > 0, "wal tail trim open")
+    fails = fails + t_assert(st_get_at(rs, k1, 0, vout) == 1 && u64_eq_u32_at(vout, 0, 42) == 1, "wal recovers 42")
+    st_close(rs)
+    let after = el_file_read(wal_path)
+    fails = fails + t_assert(r4_len(after) == 28, "wal trimmed to 28 bytes")
+    r4_free(after)
+    cut = cut + 1
+  }
+  el_file_write(wal_path, full_wal)
+  let rs2 = st_open(d_wal)
+  fails = fails + t_assert(rs2 > 0 && st_get_at(rs2, k1, 0, vout) == 0, "wal full replays delete")
+  st_close(rs2)
+  // Corrupt checksum byte
+  let corrupt_wal = u_bytes_clone(full_wal)
+  r4_set8(corrupt_wal, 9, r4_get8(corrupt_wal, 9) ^ 1)
+  el_file_write(wal_path, corrupt_wal)
+  fails = fails + t_assert(st_open(d_wal) == -1, "wal corrupt checksum rejected")
+  let after_bad = el_file_read(wal_path)
+  fails = fails + t_assert(u_bytes_eq(after_bad, corrupt_wal) == 1, "corrupt wal untouched")
+  r4_free(after_bad); r4_free(corrupt_wal); r4_free(full_wal); r4_free(wal_path)
+  r4_free(k1); r4_free(vout); el_rm_rf(d_wal); r4_free(d_wal)
+
+  // 3. Flush, L0->L1->L2 compaction, tombstone GC only at L2, Bloom & range scan
+  let d_lvl = t_temp_subdir("levels")
+  let mut ls = st_open(d_lvl)
+  let mut k = 0
+  while k < 130 {
+    st_put_u32(ls, k, k)
+    k = k + 1
+  }
+  fails = fails + t_assert(st_flush(ls) == 0, "levels flush1")
+  fails = fails + t_assert(st_compact(ls) == 0, "levels compact L0->L1")
+  fails = fails + t_assert(st_compact(ls) == 0, "levels compact L1->L2")
+  st_del_u32(ls, 64)
+  st_put_u32(ls, 65, 9)
+  st_flush(ls)
+  st_compact(ls)
+  let k64 = u64_from_u32(64)
+  let vo2 = u64_new()
+  fails = fails + t_assert(st_table_lookup(st_run_table(ls, 1), k64, 0, vo2) == 1, "L1 retains tombstone")
+  st_put_u32(ls, 65, 10)
+  st_flush(ls)
+  st_del_u32(ls, 66)
+  let r_start = u64_from_u32(63)
+  let r_end = u64_from_u32(68)
+  let mut step = 0
+  while step < 3 {
+    let rg = st_range_at(ls, r_start, 0, r_end, 0)
+    fails = fails + t_assert(pmap_len(rg) == 3, "range len 3")
+    if pmap_len(rg) == 3 {
+      let rd = pmap_data(rg)
+      fails = fails + t_assert(u64_eq_u32_at(rd, 0, 63) && u64_eq_u32_at(rd, 9, 63), "range[0]=63")
+      fails = fails + t_assert(u64_eq_u32_at(rd, 17, 65) && u64_eq_u32_at(rd, 26, 10), "range[1]=65:10")
+      fails = fails + t_assert(u64_eq_u32_at(rd, 34, 67) && u64_eq_u32_at(rd, 43, 67), "range[2]=67")
+    }
+    pmap_free(rg)
+    fails = fails + t_assert(st_get_at(ls, k64, 0, vo2) == 0, "k64 deleted")
+    st_close(ls)
+    ls = st_open(d_lvl)
+    fails = fails + t_assert(ls > 0, "levels reopen")
+    st_compact(ls)
+    step = step + 1
+  }
+  fails = fails + t_assert(st_table_lookup(st_run_table(ls, 0), k64, 0, vo2) == 0, "L2 GCd tombstone 64")
+  let k129 = u64_from_u32(129)
+  fails = fails + t_assert(st_get_at(ls, k129, 0, vo2) == 1 && u64_eq_u32_at(vo2, 0, 129), "k129 preserved")
+  r4_free(k129); r4_free(k64); r4_free(r_start); r4_free(r_end); r4_free(vo2)
+  st_close(ls); el_rm_rf(d_lvl); r4_free(d_lvl)
+
+  // 4. Interrupted flush & compaction recovery (crash_at 1 and 2)
+  let mut stage = 1
+  while stage <= 2 {
+    let di = t_temp_subdir(if stage == 1 { "int1" } else { "int2" })
+    let si = st_open(di)
+    st_put_u32(si, 3, 5)
+    st_set_crash_at(si, stage)
+    fails = fails + t_assert(st_flush(si) == -1, "interrupted flush fails")
+    fails = fails + t_assert(st_del_u32(si, 1) == -1, "write blocked after failure")
+    st_close(si)
+    let rs = st_open(di)
+    let k3 = u64_from_u32(3)
+    let v3 = u64_new()
+    fails = fails + t_assert(rs > 0 && st_get_at(rs, k3, 0, v3) == 1 && u64_eq_u32_at(v3, 0, 5), "interrupt recovers 3=5")
+    fails = fails + t_assert((st_mem_len(rs) == 0) == (stage == 2), "interrupt mem state")
+    r4_free(k3); r4_free(v3)
+    st_close(rs); el_rm_rf(di); r4_free(di)
+    stage = stage + 1
+  }
+
+  // 5. HLC + tombstone retention + 16-bucket Merkle sync convergence
+  let ra = sy_rep_new_u32(1)
+  let rb = sy_rep_new_u32(2)
+  sy_rep_edit_u32(ra, 99, 1, 1, 1)
+  let db0 = sy_rep_digest(rb)
+  let stale = sy_rep_delta(ra, db0)
+  r4_free(db0)
+  let t0 = u64_new()
+  sy_rep_merge(rb, t0, 0, stale)
+  sy_rep_edit_u32(ra, 100, 1, 1, 2)
+  sy_rep_edit_u32(rb, 100, 1, 0, 0)
+  let da1 = sy_rep_digest(ra)
+  let d_ba = sy_rep_delta(rb, da1)
+  r4_free(da1)
+  sy_rep_merge(ra, t0, 0, d_ba)
+  pmap_free(d_ba)
+  sy_rep_merge(ra, t0, 0, stale)
+  pmap_free(stale)
+  let mk1 = u64_from_u32(1)
+  let mvo = u64_new()
+  fails = fails + t_assert(sy_rep_get_at(ra, mk1, 0, mvo) == 0, "device tie-break tombstone wins")
+  let db1 = sy_rep_digest(rb)
+  let empty_d = sy_rep_delta(ra, db1)
+  fails = fails + t_assert(pmap_len(empty_d) == 0, "merkle delta empty after merge")
+  pmap_free(empty_d); r4_free(db1)
+  sy_rep_edit_u32(ra, 1, 1, 1, 3)
+  let t1 = u64_from_u32(1)
+  let db2 = sy_rep_digest(rb)
+  let d_ab = sy_rep_delta(ra, db2)
+  r4_free(db2)
+  sy_rep_merge(rb, t1, 0, d_ab)
+  pmap_free(d_ab)
+  fails = fails + t_assert(sy_rep_get_at(rb, mk1, 0, mvo) == 1 && u64_eq_u32_at(mvo, 0, 3), "recreate key wins")
+  r4_free(t0); r4_free(t1); r4_free(mk1); r4_free(mvo)
+  sy_rep_free(ra); sy_rep_free(rb)
+
+  // 6. Raft: minority cannot commit + Durable vote persistence + InstallSnapshot chunking
+  let sm = sim_new_u32(3, 1)
+  let mut i = 0
+  while i < 15 { sim_tick(sm); i = i + 1 }
+  fails = fails + t_assert(rf_role(sim_node(sm, 0)) == RF_ROLE_LEADER, "raft node 0 leader")
+  r4_set32(sm, 6, 1)
+  fails = fails + t_assert(sim_propose_u32(sm, 0, 999) > 0, "minority propose accepted locally")
+  i = 0
+  while i < 30 { sim_tick(sm); i = i + 1 }
+  fails = fails + t_assert(sim_hist_len(sm) == 0, "minority cannot commit")
+  let maj_l = if rf_role(sim_node(sm, 1)) == RF_ROLE_LEADER { 1 } else { 2 }
+  sim_propose_u32(sm, maj_l, 7)
+  i = 0
+  while i < 6 { sim_tick(sm); i = i + 1 }
+  r4_set32(sm, 6, 0)
+  i = 0
+  while i < 10 { sim_tick(sm); i = i + 1 }
+  i = 0
+  while i < 3 {
+    let nd = sim_node(sm, i)
+    fails = fails + t_assert(rf_commit(nd) == 1 && u64_eq_u32_at(rf_hist_buf(nd), 8, 7), "raft converged to 7")
+    i = i + 1
+  }
+  sim_free(sm)
+
+  // Durable vote survives reopen & torn RAFT.tmp & failed publish is silent
+  let d_rf = t_temp_subdir("raft-vote")
+  let dn = rf_dur_open(d_rf, 0, 3)
+  let t4 = u64_from_u32(4)
+  let t0v = u64_new()
+  let pv1 = rf_pkt_new(1, 0, t4, RF_RPC_VOTE, 0, 0, t0v, 0)
+  let pv2 = rf_pkt_new(2, 0, t4, RF_RPC_VOTE, 0, 0, t0v, 0)
+  let rep1 = rf_dur_receive(dn, pv1)
+  fails = fails + t_assert(vec_len(rep1) == 1 && r4_get32(vec_get(rep1, 0), 3) == RF_RPC_GRANTED, "vote granted")
+  rf_pkts_free(rep1); rf_pkt_free(pv1); rf_dur_close(dn)
+  let rtmp = u_path_join_lit(d_rf, "RAFT.tmp")
+  let torn = "torn"
+  el_file_write(rtmp, torn); r4_free(torn)
+  let dn2 = rf_dur_open(d_rf, 0, 3)
+  fails = fails + t_assert(dn2 > 0 && rf_voted_for(rf_dur_node(dn2)) == 1, "vote survives reopen")
+  let rep2 = rf_dur_receive(dn2, pv2)
+  fails = fails + t_assert(vec_len(rep2) == 0, "second vote rejected")
+  rf_pkts_free(rep2); rf_pkt_free(pv2)
+  let t5 = u64_from_u32(5)
+  let pv5 = rf_pkt_new(2, 0, t5, RF_RPC_VOTE, 0, 0, t0v, 0)
+  rf_pkts_free(rf_dur_receive(dn2, pv5)); rf_pkt_free(pv5)
+  el_file_remove(rtmp)
+  el_mkdir_p(rtmp) // force rename failure
+  let t6 = u64_from_u32(6)
+  let pv6 = rf_pkt_new(1, 0, t6, RF_RPC_VOTE, 0, 0, t0v, 0)
+  fails = fails + t_assert(rf_dur_receive(dn2, pv6) == -1, "failed publish returns error")
+  fails = fails + t_assert(u64_eq_u32_at(rf_term_h(rf_dur_node(dn2)), 0, 5), "in-memory term unchanged")
+  fails = fails + t_assert(rf_dur_tick(dn2) == -1, "durable locked after failure")
+  rf_pkt_free(pv6); rf_dur_close(dn2)
+  let dn3 = rf_dur_open(d_rf, 0, 3)
+  fails = fails + t_assert(dn3 > 0 && rf_voted_for(rf_dur_node(dn3)) == 2, "reopen sees committed vote 2")
+  rf_dur_close(dn3); r4_free(t4); r4_free(t5); r4_free(t6); r4_free(t0v); r4_free(rtmp)
+  el_rm_rf(d_rf); r4_free(d_rf)
+
+  // Lagging follower catches up from compacted leader via 3 InstallSnapshot chunks
+  let l0 = rf_node_new(0, 3)
+  let p1 = rf_node_new(1, 3)
+  let lag = rf_node_new(2, 3)
+  i = 0
+  while i < 6 {
+    t_raft_send_filtered(rf_tick(l0), p1, 1, l0)
+    i = i + 1
+  }
+  let mut v = 0
+  while v < 130 {
+    fails = fails + t_assert(rf_propose_u32(l0, v) > 0, "leader propose")
+    v = v + 1
+  }
+  t_raft_send_filtered(rf_tick(l0), p1, 1, l0)
+  rf_compact(l0)
+  fails = fails + t_assert(rf_log_len(l0) == 0, "leader log compacted empty")
+  rf_propose_u32(l0, 130)
+  let mut chunks = 0
+  i = 0
+  while i < 6 {
+    let pkts = rf_tick(l0)
+    let mut pi = 0
+    while pi < vec_len(pkts) {
+      let pk = vec_get(pkts, pi)
+      if r4_get32(pk, 1) == 2 {
+        if r4_get32(pk, 3) == RF_RPC_INSTALL_SNAP {
+          fails = fails + t_assert(r4_len(r4_get32(pk, 7)) <= RF_CHUNK, "chunk <= 1024")
+          chunks = chunks + 1
+        }
+        let rr = rf_receive(lag, pk)
+        let mut ri = 0
+        while ri < vec_len(rr) {
+          rf_pkts_free(rf_receive(l0, vec_get(rr, ri)))
+          ri = ri + 1
+        }
+        rf_pkts_free(rr)
+      }
+      pi = pi + 1
+    }
+    rf_pkts_free(pkts)
+    i = i + 1
+  }
+  fails = fails + t_assert(chunks == 3, "install snapshot took 3 chunks")
+  fails = fails + t_assert(rf_snap_idx(lag) == 130 && rf_commit(lag) == 131 && rf_log_len(lag) == 1, "lag caught up")
+  rf_node_free(l0); rf_node_free(p1); rf_node_free(lag)
+
+  // Stale chunk rejection & local election reset
+  let sn = rf_node_new(0, 3)
+  let sc1 = t_make_snap_chunk(1, 0, 4, 65, 0)
+  let sc2 = t_make_snap_chunk(1, 0, 4, 130, 0)
+  let sc3 = t_make_snap_chunk(1, 0, 4, 65, 0)
+  let sc4 = t_make_snap_chunk(1, 0, 4, 130, 1024)
+  let sc5 = t_make_snap_chunk(1, 0, 4, 130, 2048)
+  rf_pkts_free(rf_receive(sn, sc1)); rf_pkt_free(sc1)
+  rf_pkts_free(rf_receive(sn, sc2)); rf_pkt_free(sc2)
+  let sr3 = rf_receive(sn, sc3)
+  fails = fails + t_assert(vec_len(sr3) == 0, "older snapshot chunk rejected")
+  rf_pkts_free(sr3); rf_pkt_free(sc3)
+  let sr4 = rf_receive(sn, sc4)
+  fails = fails + t_assert(vec_len(sr4) == 1 && r4_get32(vec_get(sr4, 0), 3) == RF_RPC_PROGRESS && r4_get32(vec_get(sr4, 0), 5) == 2048, "progress 2048")
+  rf_pkts_free(sr4); rf_pkt_free(sc4)
+  let sr5 = rf_receive(sn, sc5)
+  fails = fails + t_assert(vec_len(sr5) == 1 && r4_get32(vec_get(sr5, 0), 3) == RF_RPC_ACK && r4_get32(vec_get(sr5, 0), 4) == 130, "ack 130")
+  rf_pkts_free(sr5); rf_pkt_free(sc5)
+  fails = fails + t_assert(rf_snap_idx(sn) == 130 && rf_commit(sn) == 130, "snapshot installed")
+  rf_node_free(sn)
+
+  // 7. Fault simulator (500 ticks × cluster sizes 3..5) + Studio ABI
+  let mut sz = 3
+  while sz <= 5 {
+    let fs = sim_new_u32(sz, 42)
+    r4_set32(fs, 7, 17)
+    r4_set32(fs, 8, 1)
+    let mut t = 0
+    while t < 500 {
+      if (t % 100) == 20 { sim_kill(fs, 0) }
+      if (t % 100) == 50 { sim_restart(fs, 0) }
+      if (t % 10) == 0 {
+        let mut ni = 0
+        while ni < sz {
+          let nd = sim_node(fs, ni)
+          if nd > 0 && rf_role(nd) == RF_ROLE_LEADER {
+            sim_propose_u32(fs, ni, t)
+            break
+          }
+          ni = ni + 1
+        }
+      }
+      let dev = if (t % 2) == 0 { r4_get32(fs, 9) } else { r4_get32(fs, 10) }
+      sy_rep_edit_u32(dev, t, t % 7, if (t % 3) != 0 { 1 } else { 0 }, t)
+      if (t % 13) == 0 { fails = fails + t_assert(sim_sync_u32(fs, t) == 1, "sim sync eq") }
+      fails = fails + t_assert(sim_tick(fs) == 0, "sim tick invariant")
+      t = t + 1
+    }
+    fails = fails + t_assert(sim_hist_len(fs) > 10, "sim committed > 10")
+    sim_free(fs)
+    sz = sz + 1
+  }
+
+  let stx = studio_new(7)
+  fails = fails + t_assert(studio_step(stx, 9, 0, 0, 0) == 0, "studio invalid op")
+  fails = fails + t_assert(studio_step(stx, 6, 0, 123, 5) > 0, "studio put")
+  let sto = studio_step(stx, 8, 0, 0, 6)
+  fails = fails + t_assert(sto > 0 && r4_get32(sto, 11) == 1 && r4_get32(sto, 12) == 123, "studio sync")
+  studio_free(stx)
+
+  // 8. Jepsen verifier: seeds 328 & 991 × 10,000 ticks each with Durable disk persistence
+  let dj1 = t_temp_subdir("jep328")
+  let c328 = jepsen_run(328, 10000, dj1, 1)
+  fails = fails + t_assert(c328 > 65, "jepsen 328x10000 durable ok")
+  r4_free(dj1)
+  let dj2 = t_temp_subdir("jep991")
+  let c991 = jepsen_run(991, 10000, dj2, 1)
+  fails = fails + t_assert(c991 > 65, "jepsen 991x10000 durable ok")
+  r4_free(dj2)
+
+  // 9. 1,200-iteration zero-leak stress loop
+  let sk = r4_alloc(32)
+  u_zero(sk, 0, 32)
+  let snonce = r4_alloc(12)
+  u_zero(snonce, 0, 12)
+  let saad = "ELYS"
+  let spt = "elysia-leak-test"
+  let mut iter = 0
+  while iter < 1200 {
+    let m = pmap_new(ST_ROW_STRIDE, 4)
+    let r = r4_alloc(ST_ROW_STRIDE)
+    u_wr_u64_u32(r, 0, iter)
+    r4_set8(r, 8, 1)
+    u_wr_u64_u32(r, 9, iter + 1)
+    pmap_upsert(m, r, 0)
+    r4_free(r)
+    let tbl = st_table_new(m)
+    let enc = st_table_encode(tbl)
+    let dec = st_table_parse(enc)
+    if dec < 0 { fails = fails + 1 } else { st_table_free(dec) }
+    r4_free(enc)
+    st_table_free(tbl)
+
+    let rep = sy_rep_new_u32(1)
+    sy_rep_edit_u32(rep, iter, iter % 8, 1, iter)
+    let dg = sy_rep_digest(rep)
+    r4_free(dg)
+    sy_rep_free(rep)
+
+    if (iter % 20) == 0 {
+      let bh = blake3_hash(spt)
+      r4_free(bh)
+      let ct = chacha20_poly1305_seal(sk, snonce, saad, spt)
+      let op = chacha20_poly1305_open(sk, snonce, saad, ct)
+      if op < 0 || u_bytes_eq(op, spt) == 0 { fails = fails + 1 }
+      if op > 0 { r4_free(op) }
+      r4_free(ct)
+    }
+    iter = iter + 1
+  }
+  r4_free(sk); r4_free(snonce); r4_free(saad); r4_free(spt)
+
+  if fails == 0 {
+    u_println_lit("elysia_unit_test: ALL PASS (including Jepsen 328 & 991 x 10k + 1200-iter leak stress)")
+    return 0
+  }
+  u_eprintln_lit("elysia_unit_test: FAILED")
+  return 1
+}

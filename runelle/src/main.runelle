@@ -1,0 +1,590 @@
+// Elysia Runelle 1.1.0: Standalone Native CLI (elysia-cli compatible + sim/jepsen/bench)
+program
+
+extern fn r4_alloc(bytes: Int) -> Int
+extern fn r4_free(h: Int) -> Int
+extern fn r4_len(h: Int) -> Int
+extern fn r4_get8(h: Int, idx: Int) -> Int
+extern fn r4_set8(h: Int, idx: Int, v: Int) -> Int
+extern fn r4_get32(h: Int, idx: Int) -> Int
+extern fn r4_set32(h: Int, idx: Int, v: Int) -> Int
+extern fn r4_copy(dst: Int, dst_off: Int, src: Int, src_off: Int, n: Int) -> Int
+
+fn cli_print_help() -> Int {
+  u_println_lit("elysia 1.1.0 (runelle)")
+  u_println_lit("usage:")
+  u_println_lit("  elysia DIR DEVICE get KEY")
+  u_println_lit("  elysia DIR DEVICE put KEY VALUE")
+  u_println_lit("  elysia DIR DEVICE del KEY")
+  u_println_lit("  elysia DIR DEVICE scan [FIRST LAST]")
+  u_println_lit("  elysia DIR DEVICE status")
+  u_println_lit("  elysia DIR DEVICE serve ADDR [--once]")
+  u_println_lit("  elysia DIR DEVICE sync ADDR")
+  u_println_lit("  elysia sim [SEED] [TICKS]")
+  u_println_lit("  elysia jepsen [SEED] [TICKS] [--mem]")
+  u_println_lit("  elysia bench")
+  u_println_lit("  elysia version")
+  u_println_lit("  elysia help")
+  return 0
+}
+
+fn cli_print_stats(sent: Int, recvd: Int) -> Int {
+  let b = buf_new()
+  let s1 = "Stats { sent: "
+  let s2 = ", received: "
+  let s3 = " }"
+  buf_push_str(b, s1)
+  buf_push_i32(b, sent)
+  buf_push_str(b, s2)
+  buf_push_i32(b, recvd)
+  buf_push_str(b, s3)
+  r4_free(s1); r4_free(s2); r4_free(s3)
+  let out = u_buf_to_bytes_free(b)
+  u_println_s(out)
+  r4_free(out)
+  return 0
+}
+
+fn cli_print_listen(addr: Int, port: Int) -> Int {
+  let mut colon = -1
+  let n = r4_len(addr)
+  let mut i = n - 1
+  while i >= 0 {
+    if r4_get8(addr, i) == 58 {
+      colon = i
+      break
+    }
+    i = i - 1
+  }
+  let b = buf_new()
+  let pfx = "listening "
+  buf_push_str(b, pfx)
+  r4_free(pfx)
+  if colon > 0 {
+    buf_push_slice(b, addr, 0, colon + 1)
+    buf_push_i32(b, port)
+  } else {
+    buf_push_str(b, addr)
+  }
+  let out = u_buf_to_bytes_free(b)
+  u_println_s(out)
+  r4_free(out)
+  return 0
+}
+
+fn cli_load_key() -> Int {
+  let name = "ELYSIA_KEY"
+  let val = el_env_get(name)
+  r4_free(name)
+  if val < 0 {
+    u_eprintln_lit("elysia: ELYSIA_KEY not set")
+    return -1
+  }
+  let key = u_hex_decode_32(val)
+  r4_free(val)
+  if key < 0 {
+    u_eprintln_lit("elysia: ELYSIA_KEY requires 64 hex digits")
+    return -1
+  }
+  return key
+}
+
+fn cli_cmd_sim(args: Int) -> Int {
+  let n = vec_len(args)
+  let seed = if n >= 3 { u_parse_i32_strict(vec_get(args, 2), 42) } else { 42 }
+  let ticks = if n >= 4 { u_parse_i32_strict(vec_get(args, 3), 500) } else { 500 }
+  let s = sim_new_u32(3, seed)
+  r4_set32(s, 7, 17)
+  r4_set32(s, 8, 1)
+  let mut t = 0
+  let mut ok = 1
+  while t < ticks && ok != 0 {
+    if (t % 100) == 20 { sim_kill(s, 0) }
+    if (t % 100) == 50 { sim_restart(s, 0) }
+    if (t % 10) == 0 {
+      let mut i = 0
+      while i < 3 {
+        let nd = sim_node(s, i)
+        if nd > 0 && rf_role(nd) == RF_ROLE_LEADER {
+          sim_propose_u32(s, i, t)
+          break
+        }
+        i = i + 1
+      }
+    }
+    let dev = if (t % 2) == 0 { r4_get32(s, 9) } else { r4_get32(s, 10) }
+    sy_rep_edit_u32(dev, t, t % 7, if (t % 3) != 0 { 1 } else { 0 }, t)
+    if (t % 13) == 0 {
+      if sim_sync_u32(s, t) == 0 { ok = 0 }
+    }
+    if sim_tick(s) != 0 { ok = 0 }
+    t = t + 1
+  }
+  let committed = sim_hist_len(s)
+  sim_free(s)
+
+  // Quick Studio ABI check (ops 0..8)
+  let st = studio_new(seed)
+  let o1 = studio_step(st, 6, 0, 99, 10)
+  let o2 = studio_step(st, 8, 0, 0, 11)
+  let studio_ok = (o1 > 0 && o2 > 0 && r4_get32(o2, 11) == 1 && r4_get32(o2, 12) == 99)
+  studio_free(st)
+
+  if ok == 0 || studio_ok == 0 {
+    u_eprintln_lit("elysia: sim invariant violation")
+    return 1
+  }
+  let b = buf_new()
+  let s1 = "sim ok seed="
+  let s2 = " ticks="
+  let s3 = " committed="
+  buf_push_str(b, s1); buf_push_i32(b, seed)
+  buf_push_str(b, s2); buf_push_i32(b, ticks)
+  buf_push_str(b, s3); buf_push_i32(b, committed)
+  r4_free(s1); r4_free(s2); r4_free(s3)
+  let line = u_buf_to_bytes_free(b)
+  u_println_s(line)
+  r4_free(line)
+  return 0
+}
+
+fn cli_run_one_jepsen(seed: Int, ticks: Int, use_durable: Int) -> Int {
+  let tmp = el_temp_dir()
+  let pid_s = u_str_from_u32(el_pid())
+  let seed_s = u_str_from_u32(seed)
+  let p1 = "elysia-jepsen-"
+  let p2 = "-"
+  let d1 = str_concat(p1, pid_s)
+  let d2 = str_concat(d1, p2)
+  let d3 = str_concat(d2, seed_s)
+  r4_free(p1); r4_free(p2); r4_free(pid_s); r4_free(seed_s); r4_free(d1); r4_free(d2)
+  let base = u_path_join(tmp, d3)
+  r4_free(tmp); r4_free(d3)
+
+  let t0 = u64_new()
+  let t1 = u64_new()
+  el_mono_ns_at(t0, 0)
+  let comp = jepsen_run(seed, ticks, base, use_durable)
+  el_mono_ns_at(t1, 0)
+  let elapsed_ms = el_mono_diff_ms(t0, 0, t1, 0)
+  r4_free(t0); r4_free(t1); r4_free(base)
+  if comp < 0 {
+    u_eprintln_lit("elysia: jepsen failed")
+    return -1
+  }
+  let b = buf_new()
+  let s1 = "jepsen ok seed="
+  let s2 = " ticks="
+  let s3 = " completed="
+  let s4 = " durable="
+  let s5 = " elapsed_ms="
+  buf_push_str(b, s1); buf_push_i32(b, seed)
+  buf_push_str(b, s2); buf_push_i32(b, ticks)
+  buf_push_str(b, s3); buf_push_i32(b, comp)
+  buf_push_str(b, s4); buf_push_i32(b, use_durable)
+  buf_push_str(b, s5); buf_push_i32(b, elapsed_ms)
+  r4_free(s1); r4_free(s2); r4_free(s3); r4_free(s4); r4_free(s5)
+  let line = u_buf_to_bytes_free(b)
+  u_println_s(line)
+  r4_free(line)
+  return 0
+}
+
+fn cli_cmd_jepsen(args: Int) -> Int {
+  let n = vec_len(args)
+  let mut use_durable = 1
+  let mut i = 2
+  while i < n {
+    if u_eq_lit(vec_get(args, i), "--mem") != 0 { use_durable = 0 }
+    i = i + 1
+  }
+  let mut has_seed = 0
+  let mut seed = 328
+  let mut ticks = 10000
+  if n >= 3 && u_eq_lit(vec_get(args, 2), "--mem") == 0 {
+    seed = u_parse_i32_strict(vec_get(args, 2), 328)
+    has_seed = 1
+  }
+  if n >= 4 && u_eq_lit(vec_get(args, 3), "--mem") == 0 {
+    ticks = u_parse_i32_strict(vec_get(args, 3), 10000)
+  }
+  if has_seed != 0 {
+    if cli_run_one_jepsen(seed, ticks, use_durable) != 0 { return 1 }
+    return 0
+  }
+  if cli_run_one_jepsen(328, ticks, use_durable) != 0 { return 1 }
+  if cli_run_one_jepsen(991, ticks, use_durable) != 0 { return 1 }
+  return 0
+}
+
+fn cli_cmd_bench() -> Int {
+  let tmp = el_temp_dir()
+  let pid_s = u_str_from_u32(el_pid())
+  let pfx = "elysia-runelle-bench-"
+  let name = str_concat(pfx, pid_s)
+  r4_free(pfx); r4_free(pid_s)
+  let root = u_path_join(tmp, name)
+  r4_free(tmp); r4_free(name)
+  el_rm_rf(root)
+  if el_mkdir_p(root) != 0 {
+    r4_free(root)
+    u_eprintln_lit("elysia: bench mkdir failed")
+    return 1
+  }
+
+  let keys = r4_alloc(256 * 4)
+  let mut i = 0
+  while i < 256 {
+    r4_set32(keys, i, i)
+    i = i + 1
+  }
+  let t0 = u64_new()
+  let t1 = u64_new()
+
+  // Sequential & random 256 writes with WAL fsync per write.
+  let mut pass = 0
+  while pass < 2 {
+    if pass == 1 {
+      let seed = u64_from_u32(42)
+      i = 255
+      while i >= 1 {
+        let j = el_u64_lcg_mod(seed, 0, i + 1)
+        let tv = r4_get32(keys, i)
+        r4_set32(keys, i, r4_get32(keys, j))
+        r4_set32(keys, j, tv)
+        i = i - 1
+      }
+      r4_free(seed)
+    }
+    let dir = if pass == 0 { u_path_join_lit(root, "seq") } else { u_path_join_lit(root, "rand") }
+    let db = st_open(dir)
+    r4_free(dir)
+    if db < 0 {
+      r4_free(keys); r4_free(t0); r4_free(t1); el_rm_rf(root); r4_free(root)
+      return 1
+    }
+    el_mono_ns_at(t0, 0)
+    i = 0
+    while i < 256 {
+      let k = r4_get32(keys, i)
+      st_put_u32(db, k, k)
+      i = i + 1
+    }
+    el_mono_ns_at(t1, 0)
+    let ns = el_mono_diff_ns(t0, 0, t1, 0)
+    st_close(db)
+    let b = buf_new()
+    let lbl = if pass == 0 { "sequential_ns=" } else { "random_ns=" }
+    buf_push_str(b, lbl); buf_push_i32(b, ns)
+    r4_free(lbl)
+    let line = u_buf_to_bytes_free(b)
+    u_println_s(line); r4_free(line)
+    pass = pass + 1
+  }
+  r4_free(keys)
+
+  // Two flushes of 16 keys + 1 compaction + 10,000 hit & Bloom miss lookups.
+  let ldir = u_path_join_lit(root, "lookup")
+  let db = st_open(ldir)
+  r4_free(ldir)
+  let mut flush_ns = 0
+  let mut batch = 0
+  while batch < 2 {
+    let mut k = batch * 16
+    while k < batch * 16 + 16 {
+      st_put_u32(db, k, k)
+      k = k + 1
+    }
+    el_mono_ns_at(t0, 0)
+    st_flush(db)
+    el_mono_ns_at(t1, 0)
+    flush_ns = flush_ns + el_mono_diff_ns(t0, 0, t1, 0)
+    batch = batch + 1
+  }
+  el_mono_ns_at(t0, 0)
+  st_compact(db)
+  el_mono_ns_at(t1, 0)
+  let compact_ns = el_mono_diff_ns(t0, 0, t1, 0)
+
+  let b_out = buf_new()
+  let l_f = "two_flushes_ns="
+  let l_c = " compact_ns="
+  buf_push_str(b_out, l_f); buf_push_i32(b_out, flush_ns)
+  buf_push_str(b_out, l_c); buf_push_i32(b_out, compact_ns)
+  r4_free(l_f); r4_free(l_c)
+  let l_fc = u_buf_to_bytes_free(b_out)
+  u_println_s(l_fc); r4_free(l_fc)
+
+  // Compute Bloom filter of keys 0..32 to exclude false positives for absent queries.
+  let bloom = r4_alloc(16)
+  u_zero(bloom, 0, 16)
+  let tmp_b = r4_alloc(16)
+  let qk = u64_new()
+  i = 0
+  while i < 32 {
+    u_wr_u64_u32(qk, 0, i)
+    el_bloom_bits_at(qk, 0, tmp_b, 0)
+    let mut bi = 0
+    while bi < 16 {
+      r4_set8(bloom, bi, r4_get8(bloom, bi) | r4_get8(tmp_b, bi))
+      bi = bi + 1
+    }
+    i = i + 1
+  }
+  r4_free(tmp_b)
+  let absent = r4_alloc(32 * 4)
+  let mut acnt = 0
+  let mut cand = 32
+  while acnt < 32 {
+    u_wr_u64_u32(qk, 0, cand)
+    if el_bloom_test_at(bloom, 0, qk, 0) == 0 {
+      r4_set32(absent, acnt, cand)
+      acnt = acnt + 1
+    }
+    cand = cand + 1
+  }
+  r4_free(bloom)
+
+  let times = r4_alloc(10000 * 4)
+  let out_v = u64_new()
+  let mut mode = 0
+  while mode < 2 {
+    i = 0
+    while i < 10000 {
+      let k = if mode == 0 { i % 32 } else { r4_get32(absent, i % 32) }
+      u_wr_u64_u32(qk, 0, k)
+      el_mono_ns_at(t0, 0)
+      let found = st_get_at(db, qk, 0, out_v)
+      el_mono_ns_at(t1, 0)
+      r4_set32(times, i, el_mono_diff_ns(t0, 0, t1, 0))
+      if mode == 0 && found == 0 {
+        u_eprintln_lit("elysia: bench hit missing")
+        st_close(db)
+        return 1
+      }
+      if mode == 1 && found != 0 {
+        u_eprintln_lit("elysia: bench miss hit")
+        st_close(db)
+        return 1
+      }
+      i = i + 1
+    }
+    el_sort_i32_buf(times, 10000)
+    let p50 = r4_get32(times, 4999)
+    let p99 = r4_get32(times, 9899)
+    let bm = buf_new()
+    let ml = if mode == 0 { "hit_p50_ns=" } else { "miss_p50_ns=" }
+    let m2 = if mode == 0 { " hit_p99_ns=" } else { " miss_p99_ns=" }
+    buf_push_str(bm, ml); buf_push_i32(bm, p50)
+    buf_push_str(bm, m2); buf_push_i32(bm, p99)
+    r4_free(ml); r4_free(m2)
+    let ml_s = u_buf_to_bytes_free(bm)
+    u_println_s(ml_s); r4_free(ml_s)
+    mode = mode + 1
+  }
+
+  r4_free(out_v); r4_free(times); r4_free(absent); r4_free(qk)
+  r4_free(t0); r4_free(t1)
+  st_close(db)
+  el_rm_rf(root)
+  r4_free(root)
+  return 0
+}
+
+fn cli_run_peer(args: Int) -> Int {
+  let argc = vec_len(args)
+  if argc < 4 {
+    u_eprintln_lit("elysia: usage: elysia DIR DEVICE get|put|del|scan|status|serve|sync ...")
+    return 1
+  }
+  let dir = vec_get(args, 1)
+  let id_s = vec_get(args, 2)
+  let op = vec_get(args, 3)
+
+  let id8 = u64_new()
+  if el_u64_parse(id_s, id8) == 0 {
+    r4_free(id8)
+    u_eprintln_lit("elysia: invalid device id")
+    return 1
+  }
+
+  // Command codes: 1=get, 2=put, 3=del, 4=scan, 5=status, 6=serve, 7=sync
+  let mut cmd = 0
+  let k8 = u64_new()
+  let v8 = u64_new()
+  let lo8 = u64_new()
+  let hi8 = u64_max_new()
+  let mut addr = -1
+  let mut once = 0
+
+  if u_eq_lit(op, "get") != 0 && argc == 5 {
+    if el_u64_parse(vec_get(args, 4), k8) != 0 { cmd = 1 }
+  } else if u_eq_lit(op, "put") != 0 && argc == 6 {
+    if el_u64_parse(vec_get(args, 4), k8) != 0 && el_u64_parse(vec_get(args, 5), v8) != 0 {
+      cmd = 2
+    }
+  } else if u_eq_lit(op, "del") != 0 && argc == 5 {
+    if el_u64_parse(vec_get(args, 4), k8) != 0 { cmd = 3 }
+  } else if u_eq_lit(op, "scan") != 0 && argc == 4 {
+    cmd = 4
+  } else if u_eq_lit(op, "scan") != 0 && argc == 6 {
+    if el_u64_parse(vec_get(args, 4), lo8) != 0 &&
+       el_u64_parse(vec_get(args, 5), hi8) != 0 &&
+       el_u64_cmp_at(lo8, 0, hi8, 0) <= 0 {
+      cmd = 4
+    }
+  } else if u_eq_lit(op, "status") != 0 && argc == 4 {
+    cmd = 5
+  } else if u_eq_lit(op, "serve") != 0 && argc == 5 {
+    addr = vec_get(args, 4)
+    cmd = 6
+  } else if u_eq_lit(op, "serve") != 0 && argc == 6 && u_eq_lit(vec_get(args, 5), "--once") != 0 {
+    addr = vec_get(args, 4)
+    once = 1
+    cmd = 6
+  } else if u_eq_lit(op, "sync") != 0 && argc == 5 {
+    addr = vec_get(args, 4)
+    cmd = 7
+  }
+
+  if cmd == 0 {
+    r4_free(id8); r4_free(k8); r4_free(v8); r4_free(lo8); r4_free(hi8)
+    u_eprintln_lit("elysia: invalid command or arguments")
+    return 1
+  }
+
+  let mut key32 = -1
+  if cmd == 6 || cmd == 7 {
+    key32 = cli_load_key()
+    if key32 < 0 {
+      r4_free(id8); r4_free(k8); r4_free(v8); r4_free(lo8); r4_free(hi8)
+      return 1
+    }
+  }
+
+  let db = pr_open(dir, id8, key32)
+  if key32 > 0 { r4_free(key32) }
+  if db < 0 {
+    r4_free(id8); r4_free(k8); r4_free(v8); r4_free(lo8); r4_free(hi8)
+    u_eprintln_lit("elysia: failed to open peer store")
+    return 1
+  }
+
+  let mut rc = 0
+  if cmd == 1 {
+    if pr_get_at(db, k8, 0, v8) == 0 {
+      u_eprintln_lit("elysia: key missing")
+      rc = 1
+    } else {
+      let vs = el_u64_to_str_at(v8, 0)
+      u_println_s(vs)
+      r4_free(vs)
+    }
+  } else if cmd == 2 || cmd == 3 {
+    let now8 = u64_new()
+    el_now_unix_ms_at(now8, 0)
+    let hv = if cmd == 2 { 1 } else { 0 }
+    if pr_write_at(db, now8, 0, k8, 0, hv, v8, 0) != 0 {
+      u_eprintln_lit("elysia: write failed")
+      rc = 1
+    }
+    r4_free(now8)
+  } else if cmd == 4 {
+    let rows = pr_rows(db)
+    let data = pmap_data(rows)
+    let n = pmap_len(rows)
+    let mut i = 0
+    while i < n {
+      let off = i * SY_ROW_STRIDE
+      if r4_get8(data, off + 32) == 0 &&
+         el_u64_cmp_at(data, off, lo8, 0) >= 0 &&
+         el_u64_cmp_at(data, off, hi8, 0) <= 0 {
+        let ks = el_u64_to_str_at(data, off)
+        let vs = el_u64_to_str_at(data, off + 33)
+        let b = buf_new()
+        buf_push_str(b, ks)
+        buf_push_byte(b, 32)
+        buf_push_str(b, vs)
+        let line = u_buf_to_bytes_free(b)
+        u_println_s(line)
+        r4_free(line); r4_free(ks); r4_free(vs)
+      }
+      i = i + 1
+    }
+  } else if cmd == 5 {
+    let b = buf_new()
+    let s1 = "device="
+    let s2 = " live="
+    buf_push_str(b, s1)
+    buf_push_str(b, id_s)
+    buf_push_str(b, s2)
+    buf_push_i32(b, pr_live_count(db))
+    r4_free(s1); r4_free(s2)
+    let line = u_buf_to_bytes_free(b)
+    u_println_s(line)
+    r4_free(line)
+  } else if cmd == 7 {
+    if pr_connect_addr(db, addr) != 0 {
+      u_eprintln_lit("elysia: sync failed")
+      rc = 1
+    } else {
+      cli_print_stats(pr_last_sent(db), pr_last_received(db))
+    }
+  } else if cmd == 6 {
+    let lid = el_tcp_listen_addr(addr)
+    if lid < 0 {
+      u_eprintln_lit("elysia: listen failed")
+      rc = 1
+    } else {
+      let port = el_tcp_local_port(lid)
+      cli_print_listen(addr, port)
+      let mut serving = 1
+      while serving != 0 {
+        if pr_serve_once(db, lid) == 0 {
+          cli_print_stats(pr_last_sent(db), pr_last_received(db))
+        } else {
+          if once != 0 || pr_needs_reopen(db) != 0 {
+            u_eprintln_lit("elysia: session failed")
+            rc = 1
+            serving = 0
+          } else {
+            u_eprintln_lit("session failed")
+          }
+        }
+        if once != 0 { serving = 0 }
+      }
+      el_tcp_close(lid)
+    }
+  }
+
+  pr_close(db)
+  r4_free(id8); r4_free(k8); r4_free(v8); r4_free(lo8); r4_free(hi8)
+  return rc
+}
+
+fn main() -> Int {
+  let args = u_cli_args()
+  let argc = vec_len(args)
+  let mut rc = 0
+  if argc < 2 {
+    cli_print_help()
+    rc = 1
+  } else {
+    let first = vec_get(args, 1)
+    if u_eq_lit(first, "version") != 0 || u_eq_lit(first, "--version") != 0 {
+      u_println_lit("elysia 1.1.0 (runelle)")
+    } else if u_eq_lit(first, "help") != 0 || u_eq_lit(first, "--help") != 0 || u_eq_lit(first, "-h") != 0 {
+      cli_print_help()
+    } else if u_eq_lit(first, "sim") != 0 {
+      rc = cli_cmd_sim(args)
+    } else if u_eq_lit(first, "jepsen") != 0 {
+      rc = cli_cmd_jepsen(args)
+    } else if u_eq_lit(first, "bench") != 0 {
+      rc = cli_cmd_bench()
+    } else {
+      rc = cli_run_peer(args)
+    }
+  }
+  u_vec_free_handles(args)
+  return rc
+}
