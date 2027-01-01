@@ -1,0 +1,530 @@
+// Elysia Runelle 2.0 Stage-6c: Native End-to-End Verification Suite
+// Tests: IEEE 802.3 CRC32, Tethered Bloom128 & Wide Bloom, WAL Framing & Crash Recovery,
+//        Sorted 64-bit LSM Table, HLC + Lexical service Clock/provide, 64-bit Raft Consensus,
+//        LogEntry sret ABI, Fault-Injected Deterministic Simulation & Zero VHeap Leaks.
+program
+
+extern fn r6_alloc(bytes: u64) -> Handle
+extern fn r6_free(h: Handle) -> i64
+extern fn r6_len(h: Handle) -> u64
+extern fn r6_root_set(h: Handle) -> i64
+extern fn r6_sget(idx: u64) -> i64
+extern fn r6_sput(idx: u64, v: i64) -> i64
+extern fn r6_print_str(s: str) -> i64
+extern fn r6_print_i64(v: i64) -> i64
+extern fn r6_print_u64(v: u64) -> i64
+extern fn r6_vheap_live_handles() -> u64
+
+fn print_lit(s: str) -> i64 {
+  r6_print_str(s)
+  r6_free(s)
+  return 0i64
+}
+
+fn check(cond: Bool, label: str) -> i64 {
+  if !cond {
+    let pfx: str = "FAIL: "
+    r6_print_str(pfx)
+    r6_free(pfx)
+    r6_print_str(label)
+    r6_free(label)
+    geis false
+  }
+  r6_free(label)
+  return 0i64
+}
+
+// --- Lexical service Clock Implementations ---
+
+fn clk_fixed_a() -> u64 {
+  return 1700000000000u64
+}
+
+fn clk_fixed_b() -> u64 {
+  return 1700000010000u64
+}
+
+fn clk_sim_step() -> u64 {
+  let cur: u64 = u64(r6_sget(0u64))
+  r6_sput(0u64, i64(cur + 10u64))
+  return cur
+}
+
+// Helper testing '?' unwinding across both provide Clock and tether scopes.
+fn storage_q_unwind_probe(t: Handle, key: u64, buf: Handle) -> StorageRes {
+  provide Clock { now_ms: clk_fixed_b } {
+    tether buf as p, n {
+      let v: u64 = table_get(t, key)?
+      let extra: u64 = u64(ptr_get64(p, 0u64, n / 8u64))
+      return StorageRes::Ok(v + extra + (Clock::now_ms() - 1700000000000u64))
+    }
+  }
+  return StorageRes::ErrNotFound(key)
+}
+
+// --- Test 1: IEEE 802.3 CRC32 & Tethered Bloom Filters ---
+
+fn test_crc32_and_bloom() -> i64 {
+  let s_empty: str = ""
+  check(crc32_bytes(s_empty) == 0x00000000u64, "crc32 empty")
+  r6_free(s_empty)
+
+  let s_vec: str = "123456789"
+  check(crc32_bytes(s_vec) == 0xCBF43926u64, "crc32 123456789")
+  r6_free(s_vec)
+
+  let s_pad: str = "xx123456789yy"
+  check(crc32_slice(s_pad, 2u64, 9u64) == 0xCBF43926u64, "crc32 slice")
+  r6_free(s_pad)
+
+  // Verify inline crc32_u64_le matches byte-buffer crc32_bytes on native 64-bit key > 2^40
+  let big_key: u64 = 0x1122334455667788u64
+  let kb: Handle = r6_alloc(8u64)
+  s6_write_u64_le(kb, 0u64, big_key)
+  check(crc32_u64_le(big_key) == crc32_bytes(kb), "crc32_u64_le matches bytes")
+  r6_free(kb)
+
+  // Elysia 128-bit Bloom128 (struct + tethered ptr_get64 + bytewise ptr_get8 parity)
+  let mut bf_val: Bloom128 = bloom128_empty()
+  let bf_buf: Handle = bloom128_buf_new()
+  let mut i: u64 = 0u64
+  while i < 12u64 {
+    let k: u64 = 0x0001000000000000u64 + i * 7919u64
+    bf_val = bloom128_add(bf_val, k)
+    bloom128_buf_add(bf_buf, k)
+    i = i + 1u64
+  }
+  let loaded: Bloom128 = bloom128_buf_load(bf_buf)
+  check(loaded.lo == bf_val.lo && loaded.hi == bf_val.hi, "bloom128 struct/buf parity")
+  check(bloom128_popcount(bf_val) >= 12u64 && bloom128_popcount(bf_val) <= 24u64, "bloom128 popcount")
+
+  i = 0u64
+  while i < 12u64 {
+    let k: u64 = 0x0001000000000000u64 + i * 7919u64
+    check(bloom128_test(bf_val, k), "bloom128 struct hit")
+    check(bloom128_buf_test(bf_buf, k), "bloom128 ptr_get64 hit")
+    check(bloom128_buf_test_bytewise(bf_buf, k), "bloom128 ptr_get8 bytewise hit")
+    i = i + 1u64
+  }
+
+  let mut misses128: u64 = 0u64
+  i = 0u64
+  while i < 100u64 {
+    let ak: u64 = 0x0009000000000000u64 + i * 104729u64
+    let t64: Bool = bloom128_buf_test(bf_buf, ak)
+    let t8: Bool = bloom128_buf_test_bytewise(bf_buf, ak)
+    check(t64 == t8, "bloom128 ptr_get64/ptr_get8 miss parity")
+    if !t64 {
+      misses128 = misses128 + 1u64
+    }
+    i = i + 1u64
+  }
+  check(misses128 >= 80u64, "bloom128 absent miss rate >= 80%")
+
+  let bf_other: Bloom128 = bloom128_add(bloom128_empty(), 0xDEADBEEFCAFEBABEu64)
+  let bf_merged: Bloom128 = bloom128_merge(bf_val, bf_other)
+  check(bloom128_test(bf_merged, 0xDEADBEEFCAFEBABEu64), "bloom128 merge new key")
+  check(bloom128_test(bf_merged, 0x0001000000000000u64), "bloom128 merge old key")
+  bloom128_buf_free(bf_buf)
+
+  // Scalable multi-word 64-bit Bloom (32 words = 2048 bits, k=3 probes)
+  let wbf: Handle = bloom_wide_new(32u64)
+  i = 0u64
+  while i < 200u64 {
+    bloom_wide_insert(wbf, 0x0020000000000000u64 + i * 31337u64)
+    i = i + 1u64
+  }
+  check(bloom_wide_bit_count(wbf) >= 350u64, "wide bloom bits set")
+  i = 0u64
+  while i < 200u64 {
+    check(bloom_wide_may_contain(wbf, 0x0020000000000000u64 + i * 31337u64), "wide bloom hit")
+    i = i + 1u64
+  }
+  let mut wide_misses: u64 = 0u64
+  i = 0u64
+  while i < 200u64 {
+    if !bloom_wide_may_contain(wbf, 0x0070000000000000u64 + i * 65537u64) {
+      wide_misses = wide_misses + 1u64
+    }
+    i = i + 1u64
+  }
+  check(wide_misses >= 180u64, "wide bloom absent miss rate >= 90%")
+  bloom_wide_free(wbf)
+  return 0i64
+}
+
+// --- Test 2: WAL CRC32 Framing, Crash Recovery, LSM Table & HLC ---
+
+fn test_storage_wal_and_hlc() -> i64 {
+  provide Clock { now_ms: clk_fixed_a } {
+    // Native 64-bit HLC timestamps via sret ABI & lexical Clock
+    let h0: HlcStamp = HlcStamp { ms: 0u64, ctr: 0u64, device: 7u64 }
+    let h1: HlcStamp = hlc_local_event(h0)
+    check(h1.ms == 1700000000000u64 && h1.ctr == 0u64 && h1.device == 7u64, "hlc local event 1")
+    let h2: HlcStamp = hlc_local_event(h1)
+    check(h2.ms == 1700000000000u64 && h2.ctr == 1u64, "hlc counter increments at same ms")
+    let rem: HlcStamp = HlcStamp { ms: 1700000005000u64, ctr: 7u64, device: 9u64 }
+    let h3: HlcStamp = hlc_tick(h2, rem)
+    check(h3.ms == 1700000005000u64 && h3.ctr == 8u64 && hlc_cmp(h2, h3) < 0i64, "hlc remote merge")
+
+    provide Clock { now_ms: clk_fixed_b } {
+      let h4: HlcStamp = hlc_local_event(h3)
+      check(h4.ms == 1700000010000u64 && h4.ctr == 0u64, "hlc nested provide Clock")
+    }
+    check(Clock::now_ms() == 1700000000000u64, "Clock restored after nested provide")
+
+    // WAL framing: 3 native 64-bit puts + 1 delete tombstone
+    let k1: u64 = 0xCAFE000000000001u64
+    let k2: u64 = 0xCAFE000000000002u64
+    let k3: u64 = 0xCAFE000000000003u64
+    let v1: u64 = 0x0000BEEF00000042u64
+    let v2: u64 = 0x0000BEEF00000099u64
+    let v3: u64 = 0x0000BEEF00000777u64
+
+    let w: Handle = wal_new(128u64)
+    let off1: u64 = wal_append_put(w, k1, v1)
+    let off2: u64 = wal_append_put(w, k2, v2)
+    let off3: u64 = wal_append_put(w, k3, v3)
+    let off4: u64 = wal_append_del(w, k2)
+    check(off1 == 28u64 && off2 == 56u64 && off3 == 84u64 && off4 == 104u64, "wal exact frame offsets")
+
+    let wbuf: Handle = wal_buf(w)
+    let scan_ok: u64 = match wal_scan_strict(wbuf, off4) {
+      StorageRes::Ok(cnt) => cnt,
+      StorageRes::ErrNotFound(_) => 0u64,
+      StorageRes::ErrCorruptCrc(_) => 0u64,
+      StorageRes::ErrTruncated(_) => 0u64,
+      StorageRes::ErrInvalidFrame(_) => 0u64,
+    }
+    check(scan_ok == 4u64, "wal strict scan 4 frames")
+
+    let tbl: Handle = table_new(8u64)
+    let rep_cnt: u64 = match table_replay_wal_strict(tbl, wbuf, off4) {
+      StorageRes::Ok(cnt) => cnt,
+      _ => 0u64,
+    }
+    check(rep_cnt == 4u64 && table_len(tbl) == 3u64, "wal replay into table")
+
+    let got1: u64 = match table_get(tbl, k1) {
+      StorageRes::Ok(v) => v,
+      _ => 0u64,
+    }
+    check(got1 == v1, "table_get k1")
+
+    let got1_plus: u64 = match table_get_plus(tbl, k1, 100u64) {
+      StorageRes::Ok(v) => v,
+      _ => 0u64,
+    }
+    check(got1_plus == v1 + 100u64, "table_get_plus ? ok")
+
+    let k2_missing: Bool = match table_get(tbl, k2) {
+      StorageRes::ErrNotFound(_) => true,
+      _ => false,
+    }
+    check(k2_missing, "table_get deleted k2 -> ErrNotFound")
+
+    // Verify KvRow sret ABI (live, tombstone, absent)
+    let row1: KvRow = table_get_row(tbl, k1)
+    check(row1.key == k1 && row1.value == v1 && row1.state == 1u64 && row1.hlc_ms == 1700000000000u64, "KvRow sret live")
+    let row2: KvRow = table_get_row(tbl, k2)
+    check(row2.key == k2 && row2.state == 0u64, "KvRow sret tombstone")
+    let row_abs: KvRow = table_get_row(tbl, 0x9999999999999999u64)
+    check(row_abs.state == 2u64, "KvRow sret absent")
+
+    // Verify '?' unwinds BOTH provide Clock and tether cleanly
+    let probe_buf: Handle = r6_alloc(16u64)
+    tether probe_buf as pp, pn {
+      ptr_set64(pp, 0u64, pn / 8u64, 5i64)
+    }
+    let p_ok: u64 = match storage_q_unwind_probe(tbl, k1, probe_buf) {
+      StorageRes::Ok(v) => v,
+      _ => 0u64,
+    }
+    check(p_ok == v1 + 5u64 + 10000u64, "storage_q_unwind_probe ok")
+    let p_err: Bool = match storage_q_unwind_probe(tbl, k2, probe_buf) {
+      StorageRes::ErrNotFound(_) => true,
+      _ => false,
+    }
+    check(p_err, "storage_q_unwind_probe ? err")
+    check(Clock::now_ms() == 1700000000000u64, "Clock restored after ? unwind")
+    r6_free(probe_buf) // Would trap exit 2 if tether were not unwound on '?'!
+
+    // Verify Bloom128 fast-rejection on absent keys
+    let mut ai: u64 = 0u64
+    while ai < 64u64 {
+      let ak: u64 = 0x5555000000000000u64 + ai * 9973u64
+      let is_nf: Bool = match table_get(tbl, ak) {
+        StorageRes::ErrNotFound(_) => true,
+        _ => false,
+      }
+      check(is_nf, "absent key ErrNotFound")
+      ai = ai + 1u64
+    }
+    check(table_bloom_rejects(tbl) >= 48u64, "table bloom128 fast-rejects")
+    table_free(tbl)
+
+    // Crash recovery: truncated tail trims cleanly; single-bit corruption rejects with ErrCorruptCrc
+    let trunc_len: u64 = off3 + 11u64
+    let strict_trunc: Bool = match wal_scan_strict(wbuf, trunc_len) {
+      StorageRes::ErrTruncated(_) => true,
+      _ => false,
+    }
+    check(strict_trunc, "wal strict rejects truncated tail")
+
+    let rec_tbl: Handle = table_new(8u64)
+    let rec_cnt: u64 = match table_replay_wal_recover(rec_tbl, wbuf, trunc_len) {
+      StorageRes::Ok(cnt) => cnt,
+      _ => 0u64,
+    }
+    check(rec_cnt == 3u64, "wal crash recovery trims truncated 4th frame")
+    let rec_k2: u64 = match table_get(rec_tbl, k2) {
+      StorageRes::Ok(v) => v,
+      _ => 0u64,
+    }
+    check(rec_k2 == v2, "wal crash recovery preserves k2 before truncated delete")
+    table_free(rec_tbl)
+
+    // Corrupt a payload byte in frame 2 -> ErrCorruptCrc
+    let bad_wal: Handle = r6_alloc(off4)
+    s6_copy_bytes(bad_wal, 0u64, wbuf, 0u64, off4)
+    tether bad_wal as bp, bn {
+      let orig: i64 = ptr_get8(bp, 38u64, bn)
+      ptr_set8(bp, 38u64, bn, orig ^ 1i64)
+    }
+    let bad_crc1: Bool = match wal_scan_strict(bad_wal, off4) {
+      StorageRes::ErrCorruptCrc(_) => true,
+      _ => false,
+    }
+    let bad_crc2: Bool = match wal_recover_prefix(bad_wal, off4) {
+      StorageRes::ErrCorruptCrc(_) => true,
+      _ => false,
+    }
+    check(bad_crc1 && bad_crc2, "wal rejects payload bit-flip with ErrCorruptCrc")
+
+    // Corrupt length-header byte in frame 1 -> ErrCorruptCrc
+    s6_copy_bytes(bad_wal, 0u64, wbuf, 0u64, off4)
+    tether bad_wal as bp, bn {
+      let orig: i64 = ptr_get8(bp, 0u64, bn)
+      ptr_set8(bp, 0u64, bn, orig ^ 2i64)
+    }
+    let bad_hdr: Bool = match wal_recover_prefix(bad_wal, off4) {
+      StorageRes::ErrCorruptCrc(_) => true,
+      _ => false,
+    }
+    check(bad_hdr, "wal rejects header length-crc corruption")
+
+    r6_free(bad_wal)
+    wal_free(w)
+  }
+  return 0i64
+}
+
+// --- Test 3: Native 64-bit Raft Election, Replication, sret LogEntry & Checkpoints ---
+
+fn drain_cluster_3(n0: Handle, n1: Handle, n2: Handle, q: Handle) -> i64 {
+  while pktq_len(q) > 0u64 {
+    let p: Handle = pktq_swap_remove(q, pktq_len(q) - 1u64)
+    let to: u64 = pkt_to(p)
+    if to == 0u64 {
+      raft_receive(n0, p, q)
+    } else if to == 1u64 {
+      raft_receive(n1, p, q)
+    } else {
+      raft_receive(n2, p, q)
+    }
+    pkt_free(p)
+  }
+  return 0i64
+}
+
+fn test_raft_consensus() -> i64 {
+  r6_sput(0u64, 1700000000000i64)
+  provide Clock { now_ms: clk_sim_step } {
+    let n0: Handle = raft_node_new(0u64, 3u64)
+    let n1: Handle = raft_node_new(1u64, 3u64)
+    let n2: Handle = raft_node_new(2u64, 3u64)
+
+    // Native 64-bit Raft term > 2^32 (zero 32-bit emulation!)
+    let base_term: u64 = 5000000000u64
+    raft_set_term(n0, base_term)
+    raft_set_term(n1, base_term)
+    raft_set_term(n2, base_term)
+
+    // Proposing on a Follower fails with ErrNotLeader and propagates via '?'
+    let fol_err: Bool = match raft_propose(n0, 123u64) {
+      RaftRes::ErrNotLeader(rc) => rc == 0u64,
+      _ => false,
+    }
+    check(fol_err, "propose on follower -> ErrNotLeader(0)")
+    let pair_err: Bool = match raft_propose_pair(n1, 1u64, 2u64) {
+      RaftRes::ErrNotLeader(_) => true,
+      _ => false,
+    }
+    check(pair_err, "propose_pair ? propagates ErrNotLeader")
+
+    // Drive election until a Leader emerges at term 5000000001
+    let q: Handle = pktq_new()
+    let mut step: u64 = 0u64
+    let mut elected: i64 = -1i64
+    while step < 25u64 && elected < 0i64 {
+      raft_tick(n0, q)
+      raft_tick(n1, q)
+      raft_tick(n2, q)
+      drain_cluster_3(n0, n1, n2, q)
+      if raft_role_to_u64(raft_role(n0)) == 2u64 { elected = 0i64 }
+      else if raft_role_to_u64(raft_role(n1)) == 2u64 { elected = 1i64 }
+      else if raft_role_to_u64(raft_role(n2)) == 2u64 { elected = 2i64 }
+      step = step + 1u64
+    }
+    check(elected >= 0i64, "3-node cluster elects leader")
+
+    let leader: Handle = if elected == 0i64 { n0 } else if elected == 1i64 { n1 } else { n2 }
+    let lterm: u64 = raft_term(leader)
+    check(lterm == base_term + 1u64, "leader term advanced natively in 64-bit u64")
+
+    // Count roles via exhaustive match on RaftRole
+    let r0: u64 = match raft_role(n0) { RaftRole::Leader => 1u64, RaftRole::Follower => 0u64, RaftRole::Candidate => 10u64 }
+    let r1: u64 = match raft_role(n1) { RaftRole::Leader => 1u64, RaftRole::Follower => 0u64, RaftRole::Candidate => 10u64 }
+    let r2: u64 = match raft_role(n2) { RaftRole::Leader => 1u64, RaftRole::Follower => 0u64, RaftRole::Candidate => 10u64 }
+    check(r0 + r1 + r2 == 1u64, "exactly 1 Leader and 2 Followers")
+
+    // Propose 4 native 64-bit entries (2 individual + 2 via '?' raft_propose_pair)
+    let p1: u64 = match raft_propose(leader, 0x000A000000000001u64) { RaftRes::Ok(ix) => ix, _ => 0u64 }
+    let p2: u64 = match raft_propose(leader, 0x000A000000000002u64) { RaftRes::Ok(ix) => ix, _ => 0u64 }
+    let p4: u64 = match raft_propose_pair(leader, 0x000A000000000003u64, 0x000A000000000004u64) { RaftRes::Ok(ix) => ix, _ => 0u64 }
+    check(p1 == 1u64 && p2 == 2u64 && p4 == 4u64, "leader proposed 4 entries")
+
+    // Replicate (round 1 commits on leader, round 2 propagates commit_index to followers)
+    raft_tick(leader, q)
+    drain_cluster_3(n0, n1, n2, q)
+    raft_tick(leader, q)
+    drain_cluster_3(n0, n1, n2, q)
+
+    check(raft_commit_index(n0) == 4u64 && raft_commit_index(n1) == 4u64 && raft_commit_index(n2) == 4u64, "all 3 nodes commit index 4")
+
+    // Verify struct LogEntry (sret ABI) matches identically across all 3 nodes with monotonic virtual Clock timestamps
+    let mut prev_ts: u64 = 0u64
+    let mut idx: u64 = 1u64
+    while idx <= 4u64 {
+      let e0: LogEntry = raft_get_entry(n0, idx)
+      let e1: LogEntry = raft_get_entry(n1, idx)
+      let e2: LogEntry = raft_get_entry(n2, idx)
+      let exp_v: u64 = 0x000A000000000000u64 + idx
+      check(e0.index == idx && e0.term == lterm && e0.value == exp_v && e0.timestamp_ms >= 1700000000000u64, "n0 LogEntry sret")
+      check(e0.timestamp_ms > prev_ts, "LogEntry virtual Clock timestamp strictly monotonic")
+      check(e1.index == idx && e1.term == lterm && e1.value == exp_v && e1.timestamp_ms == e0.timestamp_ms, "n1 LogEntry replicated")
+      check(e2.index == idx && e2.term == lterm && e2.value == exp_v && e2.timestamp_ms == e0.timestamp_ms, "n2 LogEntry replicated")
+      prev_ts = e0.timestamp_ms
+      idx = idx + 1u64
+    }
+
+    // Verify RaftStateView (6-field sret ABI)
+    let lv: RaftStateView = raft_view(leader)
+    check(lv.id == u64(elected) && lv.role_code == 2u64 && lv.term == lterm && lv.commit_index == 4u64 && lv.log_len == 4u64, "RaftStateView sret")
+
+    // Negative RPC tests: stale term and log mismatch
+    let stale_pkt: Handle = pkt_new(0u64, u64(elected), base_term, 0u64, 0u64, 0u64, 0u64, Handle(0u64), 0u64)
+    let stale_ok: Bool = match raft_receive(leader, stale_pkt, q) {
+      RaftRes::ErrStaleTerm(t) => t == lterm,
+      _ => false,
+    }
+    check(stale_ok, "stale term rejected with ErrStaleTerm")
+    pkt_free(stale_pkt)
+    // Drain stale-term ACK reply cleanly
+    while pktq_len(q) > 0u64 {
+      pkt_free(pktq_swap_remove(q, pktq_len(q) - 1u64))
+    }
+
+    let follower: Handle = if elected == 0i64 { n1 } else { n0 }
+    let f_id: u64 = if elected == 0i64 { 1u64 } else { 0u64 }
+    let bad_append: Handle = pkt_new(u64(elected), f_id, lterm, 2u64, 99u64, lterm, 0u64, Handle(0u64), 0u64)
+    let mm_ok: Bool = match raft_receive(follower, bad_append, q) {
+      RaftRes::ErrLogMismatch(b) => b == 99u64,
+      _ => false,
+    }
+    check(mm_ok, "gap AppendEntries rejected with ErrLogMismatch")
+    pkt_free(bad_append)
+
+    // CRC32-framed checkpoint roundtrip & corruption rejection
+    let ck: Handle = raft_checkpoint_frame(leader)
+    let restored: Handle = raft_node_new(u64(elected), 3u64)
+    let r_len: u64 = match raft_restore_frame(restored, ck) {
+      RaftRes::Ok(cl) => cl,
+      _ => 0u64,
+    }
+    check(r_len == 4u64 && raft_term(restored) == lterm && raft_commit_index(restored) == 4u64, "checkpoint restore ok")
+    let re3: LogEntry = raft_get_entry(restored, 3u64)
+    check(re3.value == 0x000A000000000003u64 && re3.term == lterm, "checkpoint restored entry 3")
+
+    // Flip 1 bit in checkpoint frame -> ErrCorruptCheckpoint
+    tether ck as cp, cn {
+      let b0: i64 = ptr_get8(cp, 20u64, cn)
+      ptr_set8(cp, 20u64, cn, b0 ^ 4i64)
+    }
+    let ck_bad: Bool = match raft_restore_frame(restored, ck) {
+      RaftRes::ErrCorruptCheckpoint(_) => true,
+      _ => false,
+    }
+    check(ck_bad, "corrupt checkpoint rejected")
+
+    r6_free(ck)
+    raft_node_free(restored)
+    pktq_free(q)
+    raft_node_free(n0)
+    raft_node_free(n1)
+    raft_node_free(n2)
+  }
+  return 0i64
+}
+
+// --- Test 4: Deterministic Simulation Kernel (3-Node & 5-Node + Replay Determinism) ---
+
+fn test_deterministic_simulation() -> i64 {
+  // Run 3-node fault-injected simulation TWICE with identical seed and virtual Clock
+  r6_sput(0u64, 1700000000000i64)
+  let mut r1: SimReport = SimReport { ticks: 0u64, leader_id: -1i64, max_term: 0u64, commit_len: 0u64, log_hash: 0u64, safety_ok: 0u64 }
+  provide Clock { now_ms: clk_sim_step } {
+    r1 = sim_run_deterministic(3u64, 328u64, 120u64, 15u64, 1u64, 1u64, 1u64)
+  }
+  check(r1.safety_ok == 1u64, "sim 3-node safety invariants")
+  check(r1.max_term >= 1u64 && r1.commit_len >= 5u64 && r1.log_hash != 0xCBF29CE484222325u64, "sim 3-node progress & commits")
+
+  r6_sput(0u64, 1700000000000i64)
+  let mut r2: SimReport = SimReport { ticks: 0u64, leader_id: -1i64, max_term: 0u64, commit_len: 0u64, log_hash: 0u64, safety_ok: 0u64 }
+  provide Clock { now_ms: clk_sim_step } {
+    r2 = sim_run_deterministic(3u64, 328u64, 120u64, 15u64, 1u64, 1u64, 1u64)
+  }
+  check(r1.leader_id == r2.leader_id && r1.max_term == r2.max_term && r1.commit_len == r2.commit_len && r1.log_hash == r2.log_hash, "sim 3-node bit-identical deterministic replay")
+
+  // Run 5-node fault-injected simulation (seed 991, drops + reorder + partition + crash/restart)
+  r6_sput(0u64, 1700000000000i64)
+  let mut r5: SimReport = SimReport { ticks: 0u64, leader_id: -1i64, max_term: 0u64, commit_len: 0u64, log_hash: 0u64, safety_ok: 0u64 }
+  provide Clock { now_ms: clk_sim_step } {
+    r5 = sim_run_deterministic(5u64, 991u64, 120u64, 10u64, 1u64, 1u64, 1u64)
+  }
+  check(r5.safety_ok == 1u64, "sim 5-node safety invariants")
+  check(r5.max_term >= 1u64 && r5.commit_len >= 5u64 && r5.log_hash != 0xCBF29CE484222325u64, "sim 5-node progress & commits")
+  return 0i64
+}
+
+fn main() -> i64 {
+  let clk_root: Handle = r6_alloc(16u64)
+  r6_root_set(clk_root)
+  r6_sput(0u64, 1700000000000i64)
+
+  test_crc32_and_bloom()
+  test_storage_wal_and_hlc()
+  test_raft_consensus()
+  test_deterministic_simulation()
+
+  r6_free(clk_root)
+  let live: u64 = r6_vheap_live_handles()
+  if live != 0u64 {
+    print_lit("FAIL: vheap leak detected")
+    r6_print_u64(live)
+    return 1i64
+  }
+  print_lit("elysia_s6_test: ALL PASS (CRC32, Bloom128/Wide, WAL/LSM/HLC, 64-bit Raft, Deterministic Sim, 0 vheap leaks)")
+  geis r6_vheap_live_handles() == 0u64
+  return 0i64
+}

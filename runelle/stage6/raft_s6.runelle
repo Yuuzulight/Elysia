@@ -1,0 +1,1172 @@
+// Elysia Runelle 2.0 Stage-6c: Native 64-bit Raft Consensus & Deterministic Simulation Kernel
+module elysia_raft_s6
+
+extern fn r6_alloc(bytes: u64) -> Handle
+extern fn r6_realloc(h: Handle, new_bytes: u64) -> Handle
+extern fn r6_free(h: Handle) -> i64
+extern fn r6_len(h: Handle) -> u64
+
+const RPC_VOTE: u64 = 0u64
+const RPC_GRANTED: u64 = 1u64
+const RPC_APPEND: u64 = 2u64
+const RPC_ACK: u64 = 3u64
+
+export enum RaftRole {
+  Follower,
+  Candidate,
+  Leader,
+}
+
+export enum RaftRes {
+  Ok(u64),
+  ErrNotLeader(u64),
+  ErrStaleTerm(u64),
+  ErrLogMismatch(u64),
+  ErrInvalidNode(u64),
+  ErrCorruptCheckpoint(u64),
+}
+
+// 4-field log entry returned via hidden-sret ABI (native 64-bit u64 fields, zero 32-bit emulation).
+export struct LogEntry {
+  index: u64,
+  term: u64,
+  value: u64,
+  timestamp_ms: u64,
+}
+
+// 6-field node state snapshot returned via hidden-sret ABI.
+export struct RaftStateView {
+  id: u64,
+  role_code: u64,
+  term: u64,
+  commit_index: u64,
+  log_len: u64,
+  voted_for: i64,
+}
+
+// 6-field deterministic simulation summary returned via hidden-sret ABI.
+export struct SimReport {
+  ticks: u64,
+  leader_id: i64,
+  max_term: u64,
+  commit_len: u64,
+  log_hash: u64,
+  safety_ok: u64,
+}
+
+// --- Exhaustive RaftRole Conversions ---
+
+export fn raft_role_to_u64(r: RaftRole) -> u64 {
+  return match r {
+    RaftRole::Follower => 0u64,
+    RaftRole::Candidate => 1u64,
+    RaftRole::Leader => 2u64,
+  }
+}
+
+export fn raft_role_from_u64(code: u64) -> RaftRole {
+  return match code {
+    0u64 => RaftRole::Follower,
+    1u64 => RaftRole::Candidate,
+    _ => RaftRole::Leader,
+  }
+}
+
+// --- Packet & Packet Queue Helpers ---
+// Packet header (72 bytes = 9 qwords):
+//   [0]=from, [1]=to, [2]=term, [3]=kind,
+//   [4]=arg_a, [5]=arg_b, [6]=arg_c, [7]=entries_h (0 if none), [8]=entries_cnt
+
+export fn pkt_new(from: u64, to: u64, term: u64, kind: u64, a: u64, b: u64, c: u64, entries_h: Handle, entries_cnt: u64) -> Handle {
+  let p: Handle = r6_alloc(72u64)
+  tether p as bp, bn {
+    let qw: u64 = bn / 8u64
+    ptr_set64(bp, 0u64, qw, i64(from))
+    ptr_set64(bp, 1u64, qw, i64(to))
+    ptr_set64(bp, 2u64, qw, i64(term))
+    ptr_set64(bp, 3u64, qw, i64(kind))
+    ptr_set64(bp, 4u64, qw, i64(a))
+    ptr_set64(bp, 5u64, qw, i64(b))
+    ptr_set64(bp, 6u64, qw, i64(c))
+    ptr_set64(bp, 7u64, qw, i64(u64(entries_h)))
+    ptr_set64(bp, 8u64, qw, i64(entries_cnt))
+  }
+  return p
+}
+
+export fn pkt_free(pkt: Handle) -> i64 {
+  let mut eh_u: u64 = 0u64
+  tether pkt as bp, bn {
+    eh_u = u64(ptr_get64(bp, 7u64, bn / 8u64))
+  }
+  if eh_u != 0u64 {
+    r6_free(Handle(eh_u))
+  }
+  return r6_free(pkt)
+}
+
+export fn pkt_to(pkt: Handle) -> u64 {
+  let mut out: u64 = 0u64
+  tether pkt as bp, bn {
+    out = u64(ptr_get64(bp, 1u64, bn / 8u64))
+  }
+  return out
+}
+
+export fn pkt_from(pkt: Handle) -> u64 {
+  let mut out: u64 = 0u64
+  tether pkt as bp, bn {
+    out = u64(ptr_get64(bp, 0u64, bn / 8u64))
+  }
+  return out
+}
+
+export fn pkt_kind(pkt: Handle) -> u64 {
+  let mut out: u64 = 0u64
+  tether pkt as bp, bn {
+    out = u64(ptr_get64(bp, 3u64, bn / 8u64))
+  }
+  return out
+}
+
+// Packet queue (24 bytes = 3 qwords): [0]=buf_h, [1]=len, [2]=cap
+export fn pktq_new() -> Handle {
+  let buf: Handle = r6_alloc(16u64 * 8u64)
+  let q: Handle = r6_alloc(24u64)
+  tether q as qp, qn {
+    let qw: u64 = qn / 8u64
+    ptr_set64(qp, 0u64, qw, i64(u64(buf)))
+    ptr_set64(qp, 1u64, qw, 0i64)
+    ptr_set64(qp, 2u64, qw, 16i64)
+  }
+  return q
+}
+
+export fn pktq_len(q: Handle) -> u64 {
+  let mut out: u64 = 0u64
+  tether q as qp, qn {
+    out = u64(ptr_get64(qp, 1u64, qn / 8u64))
+  }
+  return out
+}
+
+export fn pktq_push(q: Handle, pkt: Handle) -> i64 {
+  let mut buf_u: u64 = 0u64
+  let mut len: u64 = 0u64
+  let mut cap: u64 = 0u64
+  tether q as qp, qn {
+    let qw: u64 = qn / 8u64
+    buf_u = u64(ptr_get64(qp, 0u64, qw))
+    len = u64(ptr_get64(qp, 1u64, qw))
+    cap = u64(ptr_get64(qp, 2u64, qw))
+  }
+  if len == cap {
+    let ncap: u64 = cap * 2u64
+    let nbuf: Handle = r6_realloc(Handle(buf_u), ncap * 8u64)
+    buf_u = u64(nbuf)
+    tether q as qp, qn {
+      let qw: u64 = qn / 8u64
+      ptr_set64(qp, 0u64, qw, i64(buf_u))
+      ptr_set64(qp, 2u64, qw, i64(ncap))
+    }
+  }
+  tether Handle(buf_u) as bp, bn {
+    ptr_set64(bp, len, bn / 8u64, i64(u64(pkt)))
+  }
+  tether q as qp, qn {
+    ptr_set64(qp, 1u64, qn / 8u64, i64(len + 1u64))
+  }
+  return 0i64
+}
+
+export fn pktq_swap_remove(q: Handle, idx: u64) -> Handle {
+  let mut buf_u: u64 = 0u64
+  let mut len: u64 = 0u64
+  tether q as qp, qn {
+    let qw: u64 = qn / 8u64
+    buf_u = u64(ptr_get64(qp, 0u64, qw))
+    len = u64(ptr_get64(qp, 1u64, qw))
+  }
+  geis idx < len
+  let last: u64 = len - 1u64
+  let mut out_u: u64 = 0u64
+  tether Handle(buf_u) as bp, bn {
+    let qw: u64 = bn / 8u64
+    out_u = u64(ptr_get64(bp, idx, qw))
+    if idx < last {
+      ptr_set64(bp, idx, qw, ptr_get64(bp, last, qw))
+    }
+  }
+  tether q as qp, qn {
+    ptr_set64(qp, 1u64, qn / 8u64, i64(last))
+  }
+  return Handle(out_u)
+}
+
+export fn pktq_free(q: Handle) -> i64 {
+  while pktq_len(q) > 0u64 {
+    let p: Handle = pktq_swap_remove(q, pktq_len(q) - 1u64)
+    pkt_free(p)
+  }
+  let mut buf_u: u64 = 0u64
+  tether q as qp, qn {
+    buf_u = u64(ptr_get64(qp, 0u64, qn / 8u64))
+  }
+  r6_free(Handle(buf_u))
+  return r6_free(q)
+}
+
+// --- Raft Node (104 bytes = 13 qwords) ---
+//   [0]=id, [1]=n, [2]=term, [3]=has_vote, [4]=voted_for,
+//   [5]=role_code, [6]=elapsed, [7]=log_h (3 qwords/entry: term, val, ts_ms),
+//   [8]=log_len, [9]=log_cap, [10]=commit_index, [11]=match_h (n qwords),
+//   [12]=last_hb_ms
+
+fn nd_get(nd: Handle, slot: u64) -> u64 {
+  let mut v: u64 = 0u64
+  tether nd as p, n {
+    v = u64(ptr_get64(p, slot, n / 8u64))
+  }
+  return v
+}
+
+fn nd_set(nd: Handle, slot: u64, v: u64) -> i64 {
+  tether nd as p, n {
+    ptr_set64(p, slot, n / 8u64, i64(v))
+  }
+  return 0i64
+}
+
+fn fill_u64_arr(h: Handle, count: u64, val: u64) -> i64 {
+  tether h as p, n {
+    let qw: u64 = n / 8u64
+    let mut i: u64 = 0u64
+    while i < count {
+      ptr_set64(p, i, qw, i64(val))
+      i = i + 1u64
+    }
+  }
+  return 0i64
+}
+
+export fn raft_node_new(id: u64, n: u64) -> Handle {
+  geis n >= 3u64 && n <= 5u64 && id < n
+  let log_h: Handle = r6_alloc(16u64 * 24u64)
+  let mat_h: Handle = r6_alloc(n * 8u64)
+  fill_u64_arr(mat_h, n, 0u64)
+  let nd: Handle = r6_alloc(104u64)
+  tether nd as p, nb {
+    let qw: u64 = nb / 8u64
+    ptr_set64(p, 0u64, qw, i64(id))
+    ptr_set64(p, 1u64, qw, i64(n))
+    ptr_set64(p, 2u64, qw, 0i64)
+    ptr_set64(p, 3u64, qw, 0i64)
+    ptr_set64(p, 4u64, qw, 0i64)
+    ptr_set64(p, 5u64, qw, 0i64)
+    ptr_set64(p, 6u64, qw, 0i64)
+    ptr_set64(p, 7u64, qw, i64(u64(log_h)))
+    ptr_set64(p, 8u64, qw, 0i64)
+    ptr_set64(p, 9u64, qw, 16i64)
+    ptr_set64(p, 10u64, qw, 0i64)
+    ptr_set64(p, 11u64, qw, i64(u64(mat_h)))
+    ptr_set64(p, 12u64, qw, 0i64)
+  }
+  return nd
+}
+
+export fn raft_node_free(nd: Handle) -> i64 {
+  r6_free(Handle(nd_get(nd, 7u64)))
+  r6_free(Handle(nd_get(nd, 11u64)))
+  return r6_free(nd)
+}
+
+export fn raft_set_term(nd: Handle, term: u64) -> i64 {
+  return nd_set(nd, 2u64, term)
+}
+
+export fn raft_role(nd: Handle) -> RaftRole {
+  return raft_role_from_u64(nd_get(nd, 5u64))
+}
+
+export fn raft_term(nd: Handle) -> u64 {
+  return nd_get(nd, 2u64)
+}
+
+export fn raft_commit_index(nd: Handle) -> u64 {
+  return nd_get(nd, 10u64)
+}
+
+export fn raft_log_len(nd: Handle) -> u64 {
+  return nd_get(nd, 8u64)
+}
+
+export fn raft_last_hb_ms(nd: Handle) -> u64 {
+  return nd_get(nd, 12u64)
+}
+
+export fn raft_view(nd: Handle) -> RaftStateView {
+  let hv: u64 = nd_get(nd, 3u64)
+  let vf: i64 = if hv != 0u64 { i64(nd_get(nd, 4u64)) } else { -1i64 }
+  return RaftStateView {
+    id: nd_get(nd, 0u64),
+    role_code: nd_get(nd, 5u64),
+    term: nd_get(nd, 2u64),
+    commit_index: nd_get(nd, 10u64),
+    log_len: nd_get(nd, 8u64),
+    voted_for: vf,
+  }
+}
+
+fn log_ensure(nd: Handle, needed: u64) -> i64 {
+  let mut cap: u64 = nd_get(nd, 9u64)
+  if needed <= cap { return 0i64 }
+  while cap < needed {
+    cap = cap * 2u64
+  }
+  let nbuf: Handle = r6_realloc(Handle(nd_get(nd, 7u64)), cap * 24u64)
+  nd_set(nd, 7u64, u64(nbuf))
+  nd_set(nd, 9u64, cap)
+  return 0i64
+}
+
+fn log_entry_term0(nd: Handle, idx0: u64) -> u64 {
+  let lh: Handle = Handle(nd_get(nd, 7u64))
+  let mut out: u64 = 0u64
+  tether lh as lp, ln {
+    out = u64(ptr_get64(lp, idx0 * 3u64, ln / 8u64))
+  }
+  return out
+}
+
+// 1-based Raft log entry accessor returning 4-field struct LogEntry via hidden-sret ABI.
+export fn raft_get_entry(nd: Handle, idx1: u64) -> LogEntry {
+  let llen: u64 = nd_get(nd, 8u64)
+  if idx1 == 0u64 || idx1 > llen {
+    return LogEntry { index: 0u64, term: 0u64, value: 0u64, timestamp_ms: 0u64 }
+  }
+  let idx0: u64 = idx1 - 1u64
+  let lh: Handle = Handle(nd_get(nd, 7u64))
+  let mut et: u64 = 0u64
+  let mut ev: u64 = 0u64
+  let mut ets: u64 = 0u64
+  tether lh as lp, ln {
+    let qw: u64 = ln / 8u64
+    et = u64(ptr_get64(lp, idx0 * 3u64, qw))
+    ev = u64(ptr_get64(lp, idx0 * 3u64 + 1u64, qw))
+    ets = u64(ptr_get64(lp, idx0 * 3u64 + 2u64, qw))
+  }
+  return LogEntry { index: idx1, term: et, value: ev, timestamp_ms: ets }
+}
+
+fn raft_last_log_term(nd: Handle) -> u64 {
+  let llen: u64 = nd_get(nd, 8u64)
+  if llen == 0u64 { return 0u64 }
+  return log_entry_term0(nd, llen - 1u64)
+}
+
+export fn raft_propose(nd: Handle, val: u64) -> RaftRes {
+  let is_leader: Bool = match raft_role(nd) {
+    RaftRole::Leader => true,
+    RaftRole::Follower => false,
+    RaftRole::Candidate => false,
+  }
+  if !is_leader {
+    return RaftRes::ErrNotLeader(raft_role_to_u64(raft_role(nd)))
+  }
+  let llen: u64 = nd_get(nd, 8u64)
+  log_ensure(nd, llen + 1u64)
+  let term: u64 = nd_get(nd, 2u64)
+  let ts: u64 = Clock::now_ms()
+  let lh: Handle = Handle(nd_get(nd, 7u64))
+  tether lh as lp, ln {
+    let qw: u64 = ln / 8u64
+    ptr_set64(lp, llen * 3u64, qw, i64(term))
+    ptr_set64(lp, llen * 3u64 + 1u64, qw, i64(val))
+    ptr_set64(lp, llen * 3u64 + 2u64, qw, i64(ts))
+  }
+  let new_len: u64 = llen + 1u64
+  nd_set(nd, 8u64, new_len)
+  let id: u64 = nd_get(nd, 0u64)
+  let mat_h: Handle = Handle(nd_get(nd, 11u64))
+  tether mat_h as mp, mn {
+    ptr_set64(mp, id, mn / 8u64, i64(new_len))
+  }
+  return RaftRes::Ok(new_len)
+}
+
+// Demonstrates '?' propagation across consecutive Raft proposals.
+export fn raft_propose_pair(nd: Handle, v1: u64, v2: u64) -> RaftRes {
+  let i1: u64 = raft_propose(nd, v1)?
+  let i2: u64 = raft_propose(nd, v2)?
+  geis i2 == i1 + 1u64
+  return RaftRes::Ok(i2)
+}
+
+fn clone_log_suffix(nd: Handle, base: u64, count: u64) -> Handle {
+  if count == 0u64 { return Handle(0u64) }
+  let out: Handle = r6_alloc(count * 24u64)
+  let lh: Handle = Handle(nd_get(nd, 7u64))
+  tether out as dp, dn {
+    let dqw: u64 = dn / 8u64
+    tether lh as sp, sn {
+      let sqw: u64 = sn / 8u64
+      let mut i: u64 = 0u64
+      while i < count * 3u64 {
+        ptr_set64(dp, i, dqw, ptr_get64(sp, base * 3u64 + i, sqw))
+        i = i + 1u64
+      }
+    }
+  }
+  return out
+}
+
+fn raft_broadcast_append(nd: Handle, out_q: Handle) -> u64 {
+  let id: u64 = nd_get(nd, 0u64)
+  let n: u64 = nd_get(nd, 1u64)
+  let term: u64 = nd_get(nd, 2u64)
+  let llen: u64 = nd_get(nd, 8u64)
+  let commit: u64 = nd_get(nd, 10u64)
+  nd_set(nd, 12u64, Clock::now_ms())
+  let mut sent: u64 = 0u64
+  let mut peer: u64 = 0u64
+  while peer < n {
+    if peer != id {
+      let suf: Handle = clone_log_suffix(nd, 0u64, llen)
+      let p: Handle = pkt_new(id, peer, term, RPC_APPEND, 0u64, 0u64, commit, suf, llen)
+      pktq_push(out_q, p)
+      sent = sent + 1u64
+    }
+    peer = peer + 1u64
+  }
+  return sent
+}
+
+fn raft_start_election(nd: Handle, out_q: Handle) -> u64 {
+  let id: u64 = nd_get(nd, 0u64)
+  let n: u64 = nd_get(nd, 1u64)
+  let next_term: u64 = nd_get(nd, 2u64) + 1u64
+  nd_set(nd, 2u64, next_term)
+  nd_set(nd, 6u64, 0u64)
+  nd_set(nd, 3u64, 1u64)
+  nd_set(nd, 4u64, id)
+  nd_set(nd, 5u64, raft_role_to_u64(RaftRole::Candidate))
+  nd_set(nd, 12u64, Clock::now_ms())
+  let mat_h: Handle = Handle(nd_get(nd, 11u64))
+  fill_u64_arr(mat_h, n, 0u64)
+  tether mat_h as mp, mn {
+    ptr_set64(mp, id, mn / 8u64, 1i64)
+  }
+  let last_idx: u64 = nd_get(nd, 8u64)
+  let last_term: u64 = raft_last_log_term(nd)
+  let mut sent: u64 = 0u64
+  let mut peer: u64 = 0u64
+  while peer < n {
+    if peer != id {
+      let p: Handle = pkt_new(id, peer, next_term, RPC_VOTE, last_idx, last_term, 0u64, Handle(0u64), 0u64)
+      pktq_push(out_q, p)
+      sent = sent + 1u64
+    }
+    peer = peer + 1u64
+  }
+  return sent
+}
+
+// Advance one logical Raft tick using exhaustive match on RaftRole.
+export fn raft_tick(nd: Handle, out_q: Handle) -> u64 {
+  let role_action: u64 = match raft_role(nd) {
+    RaftRole::Leader => 2u64,
+    RaftRole::Candidate => 1u64,
+    RaftRole::Follower => 0u64,
+  }
+  if role_action == 2u64 {
+    return raft_broadcast_append(nd, out_q)
+  }
+  let elapsed: u64 = nd_get(nd, 6u64) + 1u64
+  nd_set(nd, 6u64, elapsed)
+  let id: u64 = nd_get(nd, 0u64)
+  let n: u64 = nd_get(nd, 1u64)
+  let term: u64 = nd_get(nd, 2u64)
+  let thresh: u64 = 6u64 + 3u64 * ((id + (term % n)) % n)
+  if elapsed < thresh {
+    return 0u64
+  }
+  return raft_start_election(nd, out_q)
+}
+
+fn quorum_median(mat_h: Handle, n: u64) -> u64 {
+  let tmp: Handle = r6_alloc(n * 8u64)
+  tether tmp as dp, dn {
+    let dqw: u64 = dn / 8u64
+    tether mat_h as sp, sn {
+      let sqw: u64 = sn / 8u64
+      let mut i: u64 = 0u64
+      while i < n {
+        ptr_set64(dp, i, dqw, ptr_get64(sp, i, sqw))
+        i = i + 1u64
+      }
+    }
+    // Insertion sort ascending on n <= 5 u64 elements.
+    let mut i: u64 = 1u64
+    while i < n {
+      let key: u64 = u64(ptr_get64(dp, i, dqw))
+      let mut j: u64 = i
+      while j > 0u64 {
+        let prev: u64 = u64(ptr_get64(dp, j - 1u64, dqw))
+        if prev <= key { break }
+        ptr_set64(dp, j, dqw, i64(prev))
+        j = j - 1u64
+      }
+      ptr_set64(dp, j, dqw, i64(key))
+      i = i + 1u64
+    }
+  }
+  let mut q: u64 = 0u64
+  tether tmp as dp, dn {
+    q = u64(ptr_get64(dp, (n - 1u64) / 2u64, dn / 8u64))
+  }
+  r6_free(tmp)
+  return q
+}
+
+fn log_entries_match(lh: Handle, base: u64, eh: Handle, count: u64) -> Bool {
+  if count == 0u64 { return true }
+  let mut eq: Bool = true
+  tether lh as lp, ln {
+    let lqw: u64 = ln / 8u64
+    tether eh as ep, en {
+      let eqw: u64 = en / 8u64
+      let mut i: u64 = 0u64
+      while i < count {
+        let lt: u64 = u64(ptr_get64(lp, (base + i) * 3u64, lqw))
+        let lv: u64 = u64(ptr_get64(lp, (base + i) * 3u64 + 1u64, lqw))
+        let et: u64 = u64(ptr_get64(ep, i * 3u64, eqw))
+        let ev: u64 = u64(ptr_get64(ep, i * 3u64 + 1u64, eqw))
+        if lt != et || lv != ev {
+          eq = false
+          break
+        }
+        i = i + 1u64
+      }
+    }
+  }
+  return eq
+}
+
+export fn raft_receive(nd: Handle, pkt: Handle, out_q: Handle) -> RaftRes {
+  let id: u64 = nd_get(nd, 0u64)
+  let n: u64 = nd_get(nd, 1u64)
+  let mut from: u64 = 0u64
+  let mut to: u64 = 0u64
+  let mut pterm: u64 = 0u64
+  let mut kind: u64 = 0u64
+  let mut arg_a: u64 = 0u64
+  let mut arg_b: u64 = 0u64
+  let mut arg_c: u64 = 0u64
+  let mut eh_u: u64 = 0u64
+  let mut ecnt: u64 = 0u64
+  tether pkt as bp, bn {
+    let qw: u64 = bn / 8u64
+    from = u64(ptr_get64(bp, 0u64, qw))
+    to = u64(ptr_get64(bp, 1u64, qw))
+    pterm = u64(ptr_get64(bp, 2u64, qw))
+    kind = u64(ptr_get64(bp, 3u64, qw))
+    arg_a = u64(ptr_get64(bp, 4u64, qw))
+    arg_b = u64(ptr_get64(bp, 5u64, qw))
+    arg_c = u64(ptr_get64(bp, 6u64, qw))
+    eh_u = u64(ptr_get64(bp, 7u64, qw))
+    ecnt = u64(ptr_get64(bp, 8u64, qw))
+  }
+  if to != id || from >= n {
+    return RaftRes::ErrInvalidNode(to)
+  }
+
+  let mut my_term: u64 = nd_get(nd, 2u64)
+  if pterm < my_term {
+    let rep: Handle = pkt_new(id, from, my_term, RPC_ACK, 0u64, 0u64, 0u64, Handle(0u64), 0u64)
+    pktq_push(out_q, rep)
+    return RaftRes::ErrStaleTerm(my_term)
+  }
+  if pterm > my_term {
+    my_term = pterm
+    nd_set(nd, 2u64, my_term)
+    nd_set(nd, 3u64, 0u64)
+    nd_set(nd, 4u64, 0u64)
+    nd_set(nd, 5u64, raft_role_to_u64(RaftRole::Follower))
+  }
+
+  if kind == RPC_VOTE {
+    let my_ll: u64 = nd_get(nd, 8u64)
+    let my_lt: u64 = raft_last_log_term(nd)
+    let up_to_date: Bool = (arg_b > my_lt) || (arg_b == my_lt && arg_a >= my_ll)
+    let can_vote: Bool = (nd_get(nd, 3u64) == 0u64) || (nd_get(nd, 4u64) == from)
+    if up_to_date && can_vote {
+      nd_set(nd, 3u64, 1u64)
+      nd_set(nd, 4u64, from)
+      nd_set(nd, 6u64, 0u64)
+      let g: Handle = pkt_new(id, from, my_term, RPC_GRANTED, 0u64, 0u64, 0u64, Handle(0u64), 0u64)
+      pktq_push(out_q, g)
+      return RaftRes::Ok(1u64)
+    }
+    return RaftRes::Ok(0u64)
+  }
+
+  if kind == RPC_GRANTED {
+    let is_cand: Bool = match raft_role(nd) {
+      RaftRole::Candidate => true,
+      RaftRole::Follower => false,
+      RaftRole::Leader => false,
+    }
+    if is_cand {
+      let mat_h: Handle = Handle(nd_get(nd, 11u64))
+      let mut votes: u64 = 0u64
+      tether mat_h as mp, mn {
+        let qw: u64 = mn / 8u64
+        ptr_set64(mp, from, qw, 1i64)
+        let mut i: u64 = 0u64
+        while i < n {
+          votes = votes + u64(ptr_get64(mp, i, qw))
+          i = i + 1u64
+        }
+      }
+      if votes > (n / 2u64) {
+        nd_set(nd, 5u64, raft_role_to_u64(RaftRole::Leader))
+        fill_u64_arr(mat_h, n, 0u64)
+        let llen: u64 = nd_get(nd, 8u64)
+        tether mat_h as mp, mn {
+          ptr_set64(mp, id, mn / 8u64, i64(llen))
+        }
+        raft_broadcast_append(nd, out_q)
+        return RaftRes::Ok(2u64)
+      }
+    }
+    return RaftRes::Ok(0u64)
+  }
+
+  if kind == RPC_APPEND {
+    let base: u64 = arg_a
+    let base_term: u64 = arg_b
+    let leader_commit: u64 = arg_c
+    nd_set(nd, 5u64, raft_role_to_u64(RaftRole::Follower))
+    nd_set(nd, 6u64, 0u64)
+    nd_set(nd, 12u64, Clock::now_ms())
+
+    let llen: u64 = nd_get(nd, 8u64)
+    let commit: u64 = nd_get(nd, 10u64)
+    if base > llen {
+      return RaftRes::ErrLogMismatch(base)
+    }
+    if base > 0u64 && log_entry_term0(nd, base - 1u64) != base_term {
+      return RaftRes::ErrLogMismatch(base)
+    }
+    let protected: u64 = if commit > base { commit - base } else { 0u64 }
+    if protected > ecnt {
+      return RaftRes::ErrLogMismatch(commit)
+    }
+    let lh0: Handle = Handle(nd_get(nd, 7u64))
+    if protected > 0u64 && !log_entries_match(lh0, base, Handle(eh_u), protected) {
+      return RaftRes::ErrLogMismatch(commit)
+    }
+
+    let new_len: u64 = base + ecnt
+    let mut same_prefix: Bool = false
+    if llen >= new_len {
+      if ecnt == 0u64 || log_entries_match(lh0, base, Handle(eh_u), ecnt) {
+        same_prefix = true
+      }
+    }
+    if !same_prefix {
+      log_ensure(nd, new_len)
+      let lh1: Handle = Handle(nd_get(nd, 7u64))
+      if ecnt > 0u64 {
+        tether lh1 as lp, ln {
+          let lqw: u64 = ln / 8u64
+          tether Handle(eh_u) as ep, en {
+            let eqw: u64 = en / 8u64
+            let mut i: u64 = 0u64
+            while i < ecnt * 3u64 {
+              ptr_set64(lp, base * 3u64 + i, lqw, ptr_get64(ep, i, eqw))
+              i = i + 1u64
+            }
+          }
+        }
+      }
+      nd_set(nd, 8u64, new_len)
+    }
+
+    let eff_commit: u64 = if leader_commit < new_len { leader_commit } else { new_len }
+    if eff_commit > commit {
+      nd_set(nd, 10u64, eff_commit)
+    }
+    let ack: Handle = pkt_new(id, from, my_term, RPC_ACK, new_len, 1u64, 0u64, Handle(0u64), 0u64)
+    pktq_push(out_q, ack)
+    return RaftRes::Ok(new_len)
+  }
+
+  if kind == RPC_ACK {
+    let is_leader: Bool = match raft_role(nd) {
+      RaftRole::Leader => true,
+      RaftRole::Follower => false,
+      RaftRole::Candidate => false,
+    }
+    if is_leader && arg_b != 0u64 {
+      let llen: u64 = nd_get(nd, 8u64)
+      let commit: u64 = nd_get(nd, 10u64)
+      let mat_h: Handle = Handle(nd_get(nd, 11u64))
+      tether mat_h as mp, mn {
+        let qw: u64 = mn / 8u64
+        let prev_m: u64 = u64(ptr_get64(mp, from, qw))
+        if arg_a > prev_m && arg_a <= llen {
+          ptr_set64(mp, from, qw, i64(arg_a))
+        }
+      }
+      let q: u64 = quorum_median(mat_h, n)
+      if q > commit && q <= llen && log_entry_term0(nd, q - 1u64) == my_term {
+        nd_set(nd, 10u64, q)
+      }
+      return RaftRes::Ok(nd_get(nd, 10u64))
+    }
+    return RaftRes::Ok(0u64)
+  }
+
+  return RaftRes::Ok(0u64)
+}
+
+// --- CRC32-Framed Raft Checkpoint & Restore (via storage_s6.rmi) ---
+
+export fn raft_checkpoint_frame(nd: Handle) -> Handle {
+  let llen: u64 = nd_get(nd, 8u64)
+  let pay_words: u64 = 7u64 + llen * 3u64
+  let pay: Handle = r6_alloc(pay_words * 8u64)
+  tether pay as pp, pn {
+    let pqw: u64 = pn / 8u64
+    ptr_set64(pp, 0u64, pqw, i64(nd_get(nd, 0u64)))
+    ptr_set64(pp, 1u64, pqw, i64(nd_get(nd, 1u64)))
+    ptr_set64(pp, 2u64, pqw, i64(nd_get(nd, 2u64)))
+    ptr_set64(pp, 3u64, pqw, i64(nd_get(nd, 3u64)))
+    ptr_set64(pp, 4u64, pqw, i64(nd_get(nd, 4u64)))
+    ptr_set64(pp, 5u64, pqw, i64(nd_get(nd, 10u64)))
+    ptr_set64(pp, 6u64, pqw, i64(llen))
+    if llen > 0u64 {
+      let lh: Handle = Handle(nd_get(nd, 7u64))
+      tether lh as lp, ln {
+        let lqw: u64 = ln / 8u64
+        let mut i: u64 = 0u64
+        while i < llen * 3u64 {
+          ptr_set64(pp, 7u64 + i, pqw, ptr_get64(lp, i, lqw))
+          i = i + 1u64
+        }
+      }
+    }
+  }
+  let frame: Handle = wal_frame_encode(pay)
+  r6_free(pay)
+  return frame
+}
+
+export fn raft_restore_frame(nd: Handle, frame: Handle) -> RaftRes {
+  let flen: u64 = r6_len(frame)
+  let verify: StorageRes = wal_verify_frame_at(frame, 0u64, flen)
+  let next_off: u64 = match verify {
+    StorageRes::Ok(v) => v,
+    StorageRes::ErrNotFound(_) => 0u64,
+    StorageRes::ErrCorruptCrc(_) => 0u64,
+    StorageRes::ErrTruncated(_) => 0u64,
+    StorageRes::ErrInvalidFrame(_) => 0u64,
+  }
+  if next_off != flen || next_off == 0u64 {
+    return RaftRes::ErrCorruptCheckpoint(flen)
+  }
+  let pay: Handle = wal_extract_payload_at(frame, 0u64)
+  let plen: u64 = r6_len(pay)
+  if plen < 56u64 || (plen % 8u64) != 0u64 {
+    r6_free(pay)
+    return RaftRes::ErrCorruptCheckpoint(plen)
+  }
+  let mut cid: u64 = 0u64
+  let mut cn: u64 = 0u64
+  let mut cterm: u64 = 0u64
+  let mut chv: u64 = 0u64
+  let mut cvf: u64 = 0u64
+  let mut ccom: u64 = 0u64
+  let mut clen: u64 = 0u64
+  tether pay as pp, pn {
+    let pqw: u64 = pn / 8u64
+    cid = u64(ptr_get64(pp, 0u64, pqw))
+    cn = u64(ptr_get64(pp, 1u64, pqw))
+    cterm = u64(ptr_get64(pp, 2u64, pqw))
+    chv = u64(ptr_get64(pp, 3u64, pqw))
+    cvf = u64(ptr_get64(pp, 4u64, pqw))
+    ccom = u64(ptr_get64(pp, 5u64, pqw))
+    clen = u64(ptr_get64(pp, 6u64, pqw))
+  }
+  if cid != nd_get(nd, 0u64) || cn != nd_get(nd, 1u64) || plen != (7u64 + clen * 3u64) * 8u64 || ccom > clen {
+    r6_free(pay)
+    return RaftRes::ErrCorruptCheckpoint(plen)
+  }
+  log_ensure(nd, clen)
+  nd_set(nd, 2u64, cterm)
+  nd_set(nd, 3u64, chv)
+  nd_set(nd, 4u64, cvf)
+  nd_set(nd, 5u64, raft_role_to_u64(RaftRole::Follower))
+  nd_set(nd, 6u64, 0u64)
+  nd_set(nd, 8u64, clen)
+  nd_set(nd, 10u64, ccom)
+  if clen > 0u64 {
+    let lh: Handle = Handle(nd_get(nd, 7u64))
+    tether lh as lp, ln {
+      let lqw: u64 = ln / 8u64
+      tether pay as pp, pn {
+        let pqw: u64 = pn / 8u64
+        let mut i: u64 = 0u64
+        while i < clen * 3u64 {
+          ptr_set64(lp, i, lqw, ptr_get64(pp, 7u64 + i, pqw))
+          i = i + 1u64
+        }
+      }
+    }
+  }
+  r6_free(pay)
+  return RaftRes::Ok(clen)
+}
+
+// --- Deterministic Simulation Kernel (Native 64-bit LCG + Lexical service Clock) ---
+
+fn lcg_next(seed: u64) -> u64 {
+  return seed * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+fn fnv1a_mix_u64(h: u64, x: u64) -> u64 {
+  return (h ^ x) * 0x100000001B3u64
+}
+
+fn sim_check_leader_term(ltab: Handle, lcnt: u64, term: u64, lid: u64) -> i64 {
+  // Returns 0 if already recorded with same leader, 1 if new, -1 if safety violated!
+  let mut res: i64 = 1i64
+  tether ltab as p, n {
+    let qw: u64 = n / 8u64
+    let mut i: u64 = 0u64
+    while i < lcnt {
+      let t: u64 = u64(ptr_get64(p, i * 2u64, qw))
+      if t == term {
+        let old_id: u64 = u64(ptr_get64(p, i * 2u64 + 1u64, qw))
+        if old_id == lid {
+          res = 0i64
+        } else {
+          res = -1i64
+        }
+        break
+      }
+      i = i + 1u64
+    }
+  }
+  return res
+}
+
+fn sim_save_ck(cks: Handle, idx: u64, nd: Handle) -> i64 {
+  let mut old_u: u64 = 0u64
+  tether cks as cp, cn {
+    old_u = u64(ptr_get64(cp, idx, cn / 8u64))
+  }
+  if old_u != 0u64 {
+    r6_free(Handle(old_u))
+  }
+  let fr: Handle = raft_checkpoint_frame(nd)
+  tether cks as cp, cn {
+    ptr_set64(cp, idx, cn / 8u64, i64(u64(fr)))
+  }
+  return 0i64
+}
+
+fn sim_node_get(nodes: Handle, idx: u64) -> u64 {
+  let mut out: u64 = 0u64
+  tether nodes as np, nn {
+    out = u64(ptr_get64(np, idx, nn / 8u64))
+  }
+  return out
+}
+
+fn sim_node_set(nodes: Handle, idx: u64, nd_u: u64) -> i64 {
+  tether nodes as np, nn {
+    ptr_set64(np, idx, nn / 8u64, i64(nd_u))
+  }
+  return 0i64
+}
+
+// Run deterministic fault-injected Raft simulation under caller-provided lexical Clock service.
+export fn sim_run_deterministic(n: u64, seed_in: u64, ticks: u64, drop_pct: u64, reorder: u64, do_partition: u64, do_crash: u64) -> SimReport {
+  geis n >= 3u64 && n <= 5u64
+  let nodes: Handle = r6_alloc(n * 8u64)
+  let cks: Handle = r6_alloc(n * 8u64)
+  fill_u64_arr(cks, n, 0u64)
+  let mut i: u64 = 0u64
+  while i < n {
+    let nd: Handle = raft_node_new(i, n)
+    sim_node_set(nodes, i, u64(nd))
+    sim_save_ck(cks, i, nd)
+    i = i + 1u64
+  }
+
+  let q: Handle = pktq_new()
+  let mut ltab_cap: u64 = 64u64
+  let mut ltab_len: u64 = 0u64
+  let mut ltab: Handle = r6_alloc(ltab_cap * 16u64)
+  let mut hist_cap: u64 = 64u64
+  let mut hist_len: u64 = 0u64
+  let mut hist: Handle = r6_alloc(hist_cap * 16u64)
+
+  let mut seed: u64 = seed_in
+  let mut safety_ok: u64 = 1u64
+  let mut next_val: u64 = 0x10000000000u64 + seed_in * 1000u64
+  let part_start: u64 = ticks / 4u64
+  let part_end: u64 = ticks / 2u64
+  let crash_tick: u64 = ticks / 3u64
+  let restart_tick: u64 = crash_tick + 8u64
+
+  let mut t: u64 = 0u64
+  while t < ticks {
+    let part_mask: u64 = if do_partition != 0u64 && t >= part_start && t < part_end { 1u64 } else { 0u64 }
+
+    // Deterministic crash and WAL-checkpoint restart of node 1
+    if do_crash != 0u64 && t == crash_tick {
+      let nd1_u: u64 = sim_node_get(nodes, 1u64)
+      if nd1_u != 0u64 {
+        raft_node_free(Handle(nd1_u))
+        sim_node_set(nodes, 1u64, 0u64)
+      }
+    }
+    if do_crash != 0u64 && t == restart_tick {
+      if sim_node_get(nodes, 1u64) == 0u64 {
+        let revived: Handle = raft_node_new(1u64, n)
+        let mut ck1_u: u64 = 0u64
+        tether cks as cp, cn {
+          ck1_u = u64(ptr_get64(cp, 1u64, cn / 8u64))
+        }
+        let rr: RaftRes = raft_restore_frame(revived, Handle(ck1_u))
+        let rok: Bool = match rr {
+          RaftRes::Ok(_) => true,
+          RaftRes::ErrNotLeader(_) => false,
+          RaftRes::ErrStaleTerm(_) => false,
+          RaftRes::ErrLogMismatch(_) => false,
+          RaftRes::ErrInvalidNode(_) => false,
+          RaftRes::ErrCorruptCheckpoint(_) => false,
+        }
+        if !rok {
+          safety_ok = 0u64
+        }
+        sim_node_set(nodes, 1u64, u64(revived))
+      }
+    }
+
+    // Propose deterministic 64-bit commands on current leader every 5 ticks
+    if (t % 5u64) == 0u64 {
+      i = 0u64
+      while i < n {
+        let nd_u: u64 = sim_node_get(nodes, i)
+        if nd_u != 0u64 {
+          let is_l: Bool = match raft_role(Handle(nd_u)) {
+            RaftRole::Leader => true,
+            RaftRole::Follower => false,
+            RaftRole::Candidate => false,
+          }
+          if is_l {
+            raft_propose(Handle(nd_u), next_val)
+            next_val = next_val + 17u64
+            sim_save_ck(cks, i, Handle(nd_u))
+            break
+          }
+        }
+        i = i + 1u64
+      }
+    }
+
+    // Tick every alive node
+    i = 0u64
+    while i < n {
+      let nd_u: u64 = sim_node_get(nodes, i)
+      if nd_u != 0u64 {
+        raft_tick(Handle(nd_u), q)
+        sim_save_ck(cks, i, Handle(nd_u))
+      }
+      i = i + 1u64
+    }
+
+    // Snapshot current queue into delivery batch
+    let batch: Handle = pktq_new()
+    while pktq_len(q) > 0u64 {
+      let p: Handle = pktq_swap_remove(q, pktq_len(q) - 1u64)
+      pktq_push(batch, p)
+    }
+
+    // Deliver batch with deterministic reorder, partition, and packet drops
+    while pktq_len(batch) > 0u64 {
+      let blen: u64 = pktq_len(batch)
+      let mut pick: u64 = blen - 1u64
+      if reorder != 0u64 {
+        seed = lcg_next(seed)
+        pick = (seed >> 16u64) % blen
+      }
+      let pkt: Handle = pktq_swap_remove(batch, pick)
+      let from: u64 = pkt_from(pkt)
+      let to: u64 = pkt_to(pkt)
+      let split: Bool = (((part_mask >> from) ^ (part_mask >> to)) & 1u64) != 0u64
+      seed = lcg_next(seed)
+      let dropped: Bool = ((seed >> 16u64) % 100u64) < drop_pct
+      if !split && !dropped {
+        let dst_u: u64 = sim_node_get(nodes, to)
+        if dst_u != 0u64 {
+          raft_receive(Handle(dst_u), pkt, q)
+          sim_save_ck(cks, to, Handle(dst_u))
+        }
+      }
+      pkt_free(pkt)
+    }
+    pktq_free(batch)
+
+    // Verify Election Safety and Append-Only Committed Prefix across all alive nodes
+    i = 0u64
+    while i < n {
+      let nd_u: u64 = sim_node_get(nodes, i)
+      if nd_u != 0u64 {
+        let nd: Handle = Handle(nd_u)
+        let is_l: Bool = match raft_role(nd) {
+          RaftRole::Leader => true,
+          RaftRole::Follower => false,
+          RaftRole::Candidate => false,
+        }
+        if is_l {
+          let trm: u64 = raft_term(nd)
+          let chk_l: i64 = sim_check_leader_term(ltab, ltab_len, trm, i)
+          if chk_l < 0i64 {
+            safety_ok = 0u64
+          } else if chk_l > 0i64 {
+            if ltab_len == ltab_cap {
+              ltab_cap = ltab_cap * 2u64
+              ltab = r6_realloc(ltab, ltab_cap * 16u64)
+            }
+            tether ltab as lp, ln {
+              let qw: u64 = ln / 8u64
+              ptr_set64(lp, ltab_len * 2u64, qw, i64(trm))
+              ptr_set64(lp, ltab_len * 2u64 + 1u64, qw, i64(i))
+            }
+            ltab_len = ltab_len + 1u64
+          }
+        }
+        let clen: u64 = raft_commit_index(nd)
+        let min_c: u64 = if hist_len < clen { hist_len } else { clen }
+        let mut ci: u64 = 0u64
+        while ci < min_c {
+          let e: LogEntry = raft_get_entry(nd, ci + 1u64)
+          let mut ht: u64 = 0u64
+          let mut hv: u64 = 0u64
+          tether hist as hp, hn {
+            let qw: u64 = hn / 8u64
+            ht = u64(ptr_get64(hp, ci * 2u64, qw))
+            hv = u64(ptr_get64(hp, ci * 2u64 + 1u64, qw))
+          }
+          if e.term != ht || e.value != hv {
+            safety_ok = 0u64
+          }
+          ci = ci + 1u64
+        }
+        if clen > hist_len {
+          if clen > hist_cap {
+            while hist_cap < clen {
+              hist_cap = hist_cap * 2u64
+            }
+            hist = r6_realloc(hist, hist_cap * 16u64)
+          }
+          let mut gi: u64 = hist_len
+          while gi < clen {
+            let e: LogEntry = raft_get_entry(nd, gi + 1u64)
+            tether hist as hp, hn {
+              let qw: u64 = hn / 8u64
+              ptr_set64(hp, gi * 2u64, qw, i64(e.term))
+              ptr_set64(hp, gi * 2u64 + 1u64, qw, i64(e.value))
+            }
+            gi = gi + 1u64
+          }
+          hist_len = clen
+        }
+      }
+      i = i + 1u64
+    }
+
+    t = t + 1u64
+  }
+
+  // Collect final cluster report and deterministic committed log FNV-1a 64-bit hash
+  let mut leader_id: i64 = -1i64
+  let mut leader_term: u64 = 0u64
+  let mut max_term: u64 = 0u64
+  let mut best_commit: u64 = 0u64
+  let mut best_nd_u: u64 = 0u64
+  i = 0u64
+  while i < n {
+    let nd_u: u64 = sim_node_get(nodes, i)
+    if nd_u != 0u64 {
+      let nd: Handle = Handle(nd_u)
+      let trm: u64 = raft_term(nd)
+      if trm > max_term {
+        max_term = trm
+      }
+      let is_l: Bool = match raft_role(nd) {
+        RaftRole::Leader => true,
+        RaftRole::Follower => false,
+        RaftRole::Candidate => false,
+      }
+      if is_l && trm >= leader_term {
+        leader_term = trm
+        leader_id = i64(i)
+      }
+      let cl: u64 = raft_commit_index(nd)
+      if cl >= best_commit {
+        best_commit = cl
+        best_nd_u = nd_u
+      }
+    }
+    i = i + 1u64
+  }
+
+  let mut log_hash: u64 = 0xCBF29CE484222325u64
+  if best_nd_u != 0u64 {
+    let mut ci: u64 = 1u64
+    while ci <= best_commit {
+      let e: LogEntry = raft_get_entry(Handle(best_nd_u), ci)
+      log_hash = fnv1a_mix_u64(log_hash, e.term)
+      log_hash = fnv1a_mix_u64(log_hash, e.value)
+      log_hash = fnv1a_mix_u64(log_hash, e.timestamp_ms)
+      ci = ci + 1u64
+    }
+  }
+
+  // Free every handle so zero vheap leaks occur
+  i = 0u64
+  while i < n {
+    let nd_u: u64 = sim_node_get(nodes, i)
+    if nd_u != 0u64 {
+      raft_node_free(Handle(nd_u))
+    }
+    let mut ck_u: u64 = 0u64
+    tether cks as cp, cn {
+      ck_u = u64(ptr_get64(cp, i, cn / 8u64))
+    }
+    if ck_u != 0u64 {
+      r6_free(Handle(ck_u))
+    }
+    i = i + 1u64
+  }
+  r6_free(nodes)
+  r6_free(cks)
+  pktq_free(q)
+  r6_free(ltab)
+  r6_free(hist)
+
+  return SimReport {
+    ticks: ticks,
+    leader_id: leader_id,
+    max_term: max_term,
+    commit_len: best_commit,
+    log_hash: log_hash,
+    safety_ok: safety_ok,
+  }
+}
