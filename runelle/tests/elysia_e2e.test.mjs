@@ -178,9 +178,9 @@ test('Studio zero-import WASM matches smoke.mjs assertions and edge cases', () =
   const mod = new WebAssembly.Module(fs.readFileSync(wasmPath));
   assert.deepEqual(WebAssembly.Module.imports(mod), []);
   const { memory, reset, step } = new WebAssembly.Instance(mod).exports;
-  const initMemBytes = memory.buffer.byteLength;
 
   reset(1);
+  const initMemBytes = memory.buffer.byteLength;
   function call(...args) {
     const ptr = step(...args);
     assert.ok(ptr);

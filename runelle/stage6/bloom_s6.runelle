@@ -1,0 +1,286 @@
+// Elysia Runelle 2.0 Stage-6c: Native 64-bit IEEE 802.3 CRC32 & Tethered Bloom Filters
+module elysia_bloom_s6
+
+extern fn r6_alloc(bytes: u64) -> Handle
+extern fn r6_free(h: Handle) -> i64
+extern fn r6_len(h: Handle) -> u64
+
+// Exact 128-bit Elysia ELYSST01 Bloom filter in two native 64-bit words.
+export struct Bloom128 { lo: u64, hi: u64 }
+
+fn crc32_step_byte(crc: u64, byte_val: u64) -> u64 {
+  let mut c: u64 = crc ^ (byte_val & 0xFFu64)
+  let mut bit: u64 = 0u64
+  while bit < 8u64 {
+    if (c & 1u64) != 0u64 {
+      c = (c >> 1u64) ^ 0xEDB88320u64
+    } else {
+      c = c >> 1u64
+    }
+    bit = bit + 1u64
+  }
+  return c
+}
+
+// Compute IEEE 802.3 CRC32 over h[off .. off + len) using zero-overhead tethered ptr_get8.
+export fn crc32_slice(h: Handle, off: u64, len: u64) -> u64 {
+  let mut c: u64 = 0xFFFFFFFFu64
+  tether h as p, n {
+    geis off + len <= n
+    let mut i: u64 = 0u64
+    while i < len {
+      let b: u64 = u64(ptr_get8(p, off + i, n)) & 0xFFu64
+      c = crc32_step_byte(c, b)
+      i = i + 1u64
+    }
+  }
+  return (c ^ 0xFFFFFFFFu64) & 0xFFFFFFFFu64
+}
+
+export fn crc32_bytes(h: Handle) -> u64 {
+  let n: u64 = r6_len(h)
+  return crc32_slice(h, 0u64, n)
+}
+
+// Inline IEEE 802.3 CRC32 over a 4-byte little-endian u32 (matches WAL frame header length CRC).
+export fn crc32_u32_le(v: u64) -> u64 {
+  let mut c: u64 = 0xFFFFFFFFu64
+  c = crc32_step_byte(c, v & 0xFFu64)
+  c = crc32_step_byte(c, (v >> 8u64) & 0xFFu64)
+  c = crc32_step_byte(c, (v >> 16u64) & 0xFFu64)
+  c = crc32_step_byte(c, (v >> 24u64) & 0xFFu64)
+  return (c ^ 0xFFFFFFFFu64) & 0xFFFFFFFFu64
+}
+
+// Inline IEEE 802.3 CRC32 over an 8-byte little-endian u64 key (matches Elysia SSTable Bloom hash).
+export fn crc32_u64_le(k: u64) -> u64 {
+  let mut c: u64 = 0xFFFFFFFFu64
+  let mut shift: u64 = 0u64
+  while shift < 64u64 {
+    c = crc32_step_byte(c, (k >> shift) & 0xFFu64)
+    shift = shift + 8u64
+  }
+  return (c ^ 0xFFFFFFFFu64) & 0xFFFFFFFFu64
+}
+
+// Native wrapping 64-bit SplitMix64 mixer (zero 32-bit emulation).
+export fn hash_splitmix64(x_in: u64) -> u64 {
+  let mut z: u64 = x_in + 0x9E3779B97F4A7C15u64
+  z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+  z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+  return z ^ (z >> 31u64)
+}
+
+export fn popcount_u64(x_in: u64) -> u64 {
+  let mut x: u64 = x_in
+  let mut cnt: u64 = 0u64
+  while x != 0u64 {
+    x = x & (x - 1u64)
+    cnt = cnt + 1u64
+  }
+  return cnt
+}
+
+export fn bloom128_empty() -> Bloom128 {
+  return Bloom128 { lo: 0u64, hi: 0u64 }
+}
+
+// Exact bit-for-bit match with Elysia's 128-bit SSTable Bloom:
+//   h = crc32(le_bytes(k)), b1 = h & 127, b2 = (h >> 8) & 127.
+export fn bloom128_key_bits(k: u64) -> Bloom128 {
+  let h: u64 = crc32_u64_le(k)
+  let b1: u64 = h & 127u64
+  let b2: u64 = (h >> 8u64) & 127u64
+  let mut lo: u64 = 0u64
+  let mut hi: u64 = 0u64
+  if b1 < 64u64 {
+    lo = lo | (1u64 << b1)
+  } else {
+    hi = hi | (1u64 << (b1 - 64u64))
+  }
+  if b2 < 64u64 {
+    lo = lo | (1u64 << b2)
+  } else {
+    hi = hi | (1u64 << (b2 - 64u64))
+  }
+  return Bloom128 { lo: lo, hi: hi }
+}
+
+export fn bloom128_add(bf: Bloom128, k: u64) -> Bloom128 {
+  let bits: Bloom128 = bloom128_key_bits(k)
+  return Bloom128 { lo: bf.lo | bits.lo, hi: bf.hi | bits.hi }
+}
+
+export fn bloom128_merge(a: Bloom128, b: Bloom128) -> Bloom128 {
+  return Bloom128 { lo: a.lo | b.lo, hi: a.hi | b.hi }
+}
+
+export fn bloom128_test(bf: Bloom128, k: u64) -> Bool {
+  let bits: Bloom128 = bloom128_key_bits(k)
+  return ((bf.lo & bits.lo) == bits.lo) && ((bf.hi & bits.hi) == bits.hi)
+}
+
+export fn bloom128_popcount(bf: Bloom128) -> u64 {
+  return popcount_u64(bf.lo) + popcount_u64(bf.hi)
+}
+
+// Handle-backed 16-byte Bloom128 buffer using tethered ptr_get64/ptr_set64 & ptr_get8.
+export fn bloom128_buf_new() -> Handle {
+  let h: Handle = r6_alloc(16u64)
+  tether h as p, n {
+    let qw: u64 = n / 8u64
+    ptr_set64(p, 0u64, qw, 0i64)
+    ptr_set64(p, 1u64, qw, 0i64)
+  }
+  return h
+}
+
+export fn bloom128_buf_free(h: Handle) -> i64 {
+  return r6_free(h)
+}
+
+export fn bloom128_buf_load(h: Handle) -> Bloom128 {
+  let mut lo: u64 = 0u64
+  let mut hi: u64 = 0u64
+  tether h as p, n {
+    geis n >= 16u64
+    let qw: u64 = n / 8u64
+    lo = u64(ptr_get64(p, 0u64, qw))
+    hi = u64(ptr_get64(p, 1u64, qw))
+  }
+  return Bloom128 { lo: lo, hi: hi }
+}
+
+export fn bloom128_buf_store(h: Handle, bf: Bloom128) -> i64 {
+  tether h as p, n {
+    geis n >= 16u64
+    let qw: u64 = n / 8u64
+    ptr_set64(p, 0u64, qw, i64(bf.lo))
+    ptr_set64(p, 1u64, qw, i64(bf.hi))
+  }
+  return 0i64
+}
+
+export fn bloom128_buf_add(h: Handle, k: u64) -> i64 {
+  let bits: Bloom128 = bloom128_key_bits(k)
+  tether h as p, n {
+    geis n >= 16u64
+    let qw: u64 = n / 8u64
+    let lo: u64 = u64(ptr_get64(p, 0u64, qw)) | bits.lo
+    let hi: u64 = u64(ptr_get64(p, 1u64, qw)) | bits.hi
+    ptr_set64(p, 0u64, qw, i64(lo))
+    ptr_set64(p, 1u64, qw, i64(hi))
+  }
+  return 0i64
+}
+
+export fn bloom128_buf_test(h: Handle, k: u64) -> Bool {
+  let bits: Bloom128 = bloom128_key_bits(k)
+  let mut ok: Bool = false
+  tether h as p, n {
+    geis n >= 16u64
+    let qw: u64 = n / 8u64
+    let lo: u64 = u64(ptr_get64(p, 0u64, qw))
+    let hi: u64 = u64(ptr_get64(p, 1u64, qw))
+    ok = ((lo & bits.lo) == bits.lo) && ((hi & bits.hi) == bits.hi)
+  }
+  return ok
+}
+
+// Bytewise verification via tethered ptr_get8 matching Elysia's on-disk 16-byte ELYSST01 Bloom.
+export fn bloom128_buf_test_bytewise(h: Handle, k: u64) -> Bool {
+  let hv: u64 = crc32_u64_le(k)
+  let b1: u64 = hv & 127u64
+  let b2: u64 = (hv >> 8u64) & 127u64
+  let mut ok: Bool = false
+  tether h as p, n {
+    geis n >= 16u64
+    let byte1: u64 = u64(ptr_get8(p, b1 >> 3u64, n))
+    let byte2: u64 = u64(ptr_get8(p, b2 >> 3u64, n))
+    let m1: u64 = 1u64 << (b1 & 7u64)
+    let m2: u64 = 1u64 << (b2 & 7u64)
+    ok = ((byte1 & m1) != 0u64) && ((byte2 & m2) != 0u64)
+  }
+  return ok
+}
+
+// Scalable multi-word 64-bit Bloom filter (k=3 probes, zero-copy tethered ptr_get64/ptr_set64).
+export fn bloom_wide_new(num_words: u64) -> Handle {
+  geis num_words > 0u64
+  let h: Handle = r6_alloc(num_words * 8u64)
+  tether h as p, n {
+    let qw: u64 = n / 8u64
+    let mut i: u64 = 0u64
+    while i < qw {
+      ptr_set64(p, i, qw, 0i64)
+      i = i + 1u64
+    }
+  }
+  return h
+}
+
+export fn bloom_wide_free(bf: Handle) -> i64 {
+  return r6_free(bf)
+}
+
+export fn bloom_wide_insert(bf: Handle, key: u64) -> i64 {
+  let h1: u64 = hash_splitmix64(key)
+  let h2: u64 = hash_splitmix64(key ^ 0xA0761D6478BD642Fu64)
+  let h3: u64 = crc32_u64_le(key) ^ (h1 >> 32u64)
+  tether bf as p, n {
+    let qw: u64 = n / 8u64
+    let total_bits: u64 = qw * 64u64
+    let bit1: u64 = h1 % total_bits
+    let bit2: u64 = h2 % total_bits
+    let bit3: u64 = h3 % total_bits
+
+    let w1: u64 = bit1 >> 6u64
+    let v1: u64 = u64(ptr_get64(p, w1, qw)) | (1u64 << (bit1 & 63u64))
+    ptr_set64(p, w1, qw, i64(v1))
+
+    let w2: u64 = bit2 >> 6u64
+    let v2: u64 = u64(ptr_get64(p, w2, qw)) | (1u64 << (bit2 & 63u64))
+    ptr_set64(p, w2, qw, i64(v2))
+
+    let w3: u64 = bit3 >> 6u64
+    let v3: u64 = u64(ptr_get64(p, w3, qw)) | (1u64 << (bit3 & 63u64))
+    ptr_set64(p, w3, qw, i64(v3))
+  }
+  return 0i64
+}
+
+export fn bloom_wide_may_contain(bf: Handle, key: u64) -> Bool {
+  let h1: u64 = hash_splitmix64(key)
+  let h2: u64 = hash_splitmix64(key ^ 0xA0761D6478BD642Fu64)
+  let h3: u64 = crc32_u64_le(key) ^ (h1 >> 32u64)
+  let mut present: Bool = false
+  tether bf as p, n {
+    let qw: u64 = n / 8u64
+    let total_bits: u64 = qw * 64u64
+    let bit1: u64 = h1 % total_bits
+    let bit2: u64 = h2 % total_bits
+    let bit3: u64 = h3 % total_bits
+
+    let w1: u64 = u64(ptr_get64(p, bit1 >> 6u64, qw))
+    let w2: u64 = u64(ptr_get64(p, bit2 >> 6u64, qw))
+    let w3: u64 = u64(ptr_get64(p, bit3 >> 6u64, qw))
+    let ok1: Bool = (w1 & (1u64 << (bit1 & 63u64))) != 0u64
+    let ok2: Bool = (w2 & (1u64 << (bit2 & 63u64))) != 0u64
+    let ok3: Bool = (w3 & (1u64 << (bit3 & 63u64))) != 0u64
+    present = ok1 && ok2 && ok3
+  }
+  return present
+}
+
+export fn bloom_wide_bit_count(bf: Handle) -> u64 {
+  let mut total: u64 = 0u64
+  tether bf as p, n {
+    let qw: u64 = n / 8u64
+    let mut i: u64 = 0u64
+    while i < qw {
+      total = total + popcount_u64(u64(ptr_get64(p, i, qw)))
+      i = i + 1u64
+    }
+  }
+  return total
+}

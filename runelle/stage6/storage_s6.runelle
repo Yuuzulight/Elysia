@@ -1,0 +1,592 @@
+// Elysia Runelle 2.0 Stage-6c: Native 64-bit WAL CRC32 Framing, LSM Table & HLC Storage Engine
+module elysia_storage_s6
+
+extern fn r6_alloc(bytes: u64) -> Handle
+extern fn r6_realloc(h: Handle, new_bytes: u64) -> Handle
+extern fn r6_free(h: Handle) -> i64
+extern fn r6_len(h: Handle) -> u64
+
+// Lexical clock service shared across storage, Raft, and deterministic simulation via .rmi.
+export service Clock {
+  fn now_ms() -> u64
+}
+
+// Unified storage/WAL result enum supporting exhaustive match and '?' propagation.
+export enum StorageRes {
+  Ok(u64),
+  ErrNotFound(u64),
+  ErrCorruptCrc(u64),
+  ErrTruncated(u64),
+  ErrInvalidFrame(u64),
+}
+
+// Native 64-bit Hybrid Logical Clock stamp (3 fields -> hidden sret ABI, zero 32-bit emulation).
+export struct HlcStamp {
+  ms: u64,
+  ctr: u64,
+  device: u64,
+}
+
+// Native 64-bit LSM key/value row view (4 fields -> hidden sret ABI).
+export struct KvRow {
+  key: u64,
+  value: u64,
+  hlc_ms: u64,
+  state: u64,
+}
+
+// --- Hybrid Logical Clock (HLC) using lexical service Clock ---
+
+export fn hlc_cmp(a: HlcStamp, b: HlcStamp) -> i64 {
+  if a.ms < b.ms { return -1i64 }
+  if a.ms > b.ms { return 1i64 }
+  if a.ctr < b.ctr { return -1i64 }
+  if a.ctr > b.ctr { return 1i64 }
+  if a.device < b.device { return -1i64 }
+  if a.device > b.device { return 1i64 }
+  return 0i64
+}
+
+export fn hlc_tick(local: HlcStamp, remote: HlcStamp) -> HlcStamp {
+  let phys: u64 = Clock::now_ms()
+  let mut hi_ms: u64 = local.ms
+  let mut hi_ctr: u64 = local.ctr
+  if remote.ms > hi_ms {
+    hi_ms = remote.ms
+    hi_ctr = remote.ctr
+  } else if remote.ms == hi_ms && remote.ctr > hi_ctr {
+    hi_ctr = remote.ctr
+  }
+  if phys > hi_ms {
+    return HlcStamp { ms: phys, ctr: 0u64, device: local.device }
+  }
+  return HlcStamp { ms: hi_ms, ctr: hi_ctr + 1u64, device: local.device }
+}
+
+export fn hlc_local_event(local: HlcStamp) -> HlcStamp {
+  let zero: HlcStamp = HlcStamp { ms: 0u64, ctr: 0u64, device: 0u64 }
+  return hlc_tick(local, zero)
+}
+
+// --- Tethered Byte & Little-Endian Codec Helpers ---
+
+export fn s6_copy_bytes(dst: Handle, dst_off: u64, src: Handle, src_off: u64, count: u64) -> i64 {
+  if count == 0u64 { return 0i64 }
+  tether dst as dp, dn {
+    geis dst_off + count <= dn
+    tether src as sp, sn {
+      geis src_off + count <= sn
+      let mut i: u64 = 0u64
+      while i < count {
+        ptr_set8(dp, dst_off + i, dn, ptr_get8(sp, src_off + i, sn))
+        i = i + 1u64
+      }
+    }
+  }
+  return 0i64
+}
+
+export fn s6_bytes_eq(a: Handle, a_off: u64, b: Handle, b_off: u64, count: u64) -> Bool {
+  if count == 0u64 { return true }
+  let mut eq: Bool = true
+  tether a as ap, an {
+    if a_off + count > an {
+      eq = false
+    } else {
+      tether b as bp, bn {
+        if b_off + count > bn {
+          eq = false
+        } else {
+          let mut i: u64 = 0u64
+          while i < count {
+            if ptr_get8(ap, a_off + i, an) != ptr_get8(bp, b_off + i, bn) {
+              eq = false
+              break
+            }
+            i = i + 1u64
+          }
+        }
+      }
+    }
+  }
+  return eq
+}
+
+export fn s6_read_u32_le(h: Handle, off: u64) -> u64 {
+  let mut out: u64 = 0u64
+  tether h as p, n {
+    geis off + 4u64 <= n
+    let b0: u64 = u64(ptr_get8(p, off, n)) & 0xFFu64
+    let b1: u64 = u64(ptr_get8(p, off + 1u64, n)) & 0xFFu64
+    let b2: u64 = u64(ptr_get8(p, off + 2u64, n)) & 0xFFu64
+    let b3: u64 = u64(ptr_get8(p, off + 3u64, n)) & 0xFFu64
+    out = b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64)
+  }
+  return out
+}
+
+export fn s6_write_u32_le(h: Handle, off: u64, v: u64) -> i64 {
+  tether h as p, n {
+    geis off + 4u64 <= n
+    ptr_set8(p, off, n, i64(v & 0xFFu64))
+    ptr_set8(p, off + 1u64, n, i64((v >> 8u64) & 0xFFu64))
+    ptr_set8(p, off + 2u64, n, i64((v >> 16u64) & 0xFFu64))
+    ptr_set8(p, off + 3u64, n, i64((v >> 24u64) & 0xFFu64))
+  }
+  return 0i64
+}
+
+export fn s6_read_u64_le(h: Handle, off: u64) -> u64 {
+  let lo: u64 = s6_read_u32_le(h, off)
+  let hi: u64 = s6_read_u32_le(h, off + 4u64)
+  return lo | (hi << 32u64)
+}
+
+export fn s6_write_u64_le(h: Handle, off: u64, v: u64) -> i64 {
+  s6_write_u32_le(h, off, v & 0xFFFFFFFFu64)
+  s6_write_u32_le(h, off + 4u64, (v >> 32u64) & 0xFFFFFFFFu64)
+  return 0i64
+}
+
+// --- Exact Elysia WAL Frame Codec: [len:u32][crc(len):u32][payload][crc(payload):u32] ---
+
+export fn wal_frame_encode(payload: Handle) -> Handle {
+  let plen: u64 = r6_len(payload)
+  let frame: Handle = r6_alloc(12u64 + plen)
+  s6_write_u32_le(frame, 0u64, plen)
+  s6_write_u32_le(frame, 4u64, crc32_u32_le(plen))
+  if plen > 0u64 {
+    s6_copy_bytes(frame, 8u64, payload, 0u64, plen)
+  }
+  let dcrc: u64 = crc32_slice(frame, 8u64, plen)
+  s6_write_u32_le(frame, 8u64 + plen, dcrc)
+  return frame
+}
+
+export fn wal_verify_frame_at(buf: Handle, off: u64, limit: u64) -> StorageRes {
+  if off >= limit {
+    return StorageRes::ErrTruncated(off)
+  }
+  if limit - off < 8u64 {
+    return StorageRes::ErrTruncated(off)
+  }
+  let plen: u64 = s6_read_u32_le(buf, off)
+  let lcrc: u64 = s6_read_u32_le(buf, off + 4u64)
+  if crc32_u32_le(plen) != lcrc {
+    return StorageRes::ErrCorruptCrc(off)
+  }
+  if plen > limit || (limit - off) < (12u64 + plen) {
+    return StorageRes::ErrTruncated(off)
+  }
+  let got_dcrc: u64 = s6_read_u32_le(buf, off + 8u64 + plen)
+  let exp_dcrc: u64 = crc32_slice(buf, off + 8u64, plen)
+  if got_dcrc != exp_dcrc {
+    return StorageRes::ErrCorruptCrc(off + 8u64 + plen)
+  }
+  return StorageRes::Ok(off + 12u64 + plen)
+}
+
+export fn wal_extract_payload_at(buf: Handle, off: u64) -> Handle {
+  let plen: u64 = s6_read_u32_le(buf, off)
+  let out: Handle = r6_alloc(plen)
+  if plen > 0u64 {
+    s6_copy_bytes(out, 0u64, buf, off + 8u64, plen)
+  }
+  return out
+}
+
+// Strict scan using '?' propagation: fails on either CRC corruption or truncation.
+export fn wal_scan_strict(buf: Handle, limit: u64) -> StorageRes {
+  let mut off: u64 = 0u64
+  let mut count: u64 = 0u64
+  while off < limit {
+    let next_off: u64 = wal_verify_frame_at(buf, off, limit)?
+    off = next_off
+    count = count + 1u64
+  }
+  return StorageRes::Ok(count)
+}
+
+// Elysia crash-recovery WAL scan: trims clean incomplete tail, rejects mid-log CRC corruption.
+export fn wal_recover_prefix(buf: Handle, limit: u64) -> StorageRes {
+  let mut off: u64 = 0u64
+  while off < limit {
+    let st: StorageRes = wal_verify_frame_at(buf, off, limit)
+    let action: i64 = match st {
+      StorageRes::Ok(_) => 1i64,
+      StorageRes::ErrTruncated(_) => 0i64,
+      StorageRes::ErrCorruptCrc(_) => -1i64,
+      StorageRes::ErrNotFound(_) => -2i64,
+      StorageRes::ErrInvalidFrame(_) => -2i64,
+    }
+    if action == 0i64 {
+      return StorageRes::Ok(off)
+    }
+    if action < 0i64 {
+      return st
+    }
+    let next_off: u64 = match st {
+      StorageRes::Ok(v) => v,
+      _ => off,
+    }
+    off = next_off
+  }
+  return StorageRes::Ok(off)
+}
+
+// --- Growable In-Memory WAL Log (header: 24 bytes = [0]=buf_h, [1]=len, [2]=cap) ---
+
+export fn wal_new(init_cap: u64) -> Handle {
+  let cap: u64 = if init_cap < 64u64 { 64u64 } else { init_cap }
+  let buf: Handle = r6_alloc(cap)
+  let hdr: Handle = r6_alloc(24u64)
+  tether hdr as p, n {
+    let qw: u64 = n / 8u64
+    ptr_set64(p, 0u64, qw, i64(u64(buf)))
+    ptr_set64(p, 1u64, qw, 0i64)
+    ptr_set64(p, 2u64, qw, i64(cap))
+  }
+  return hdr
+}
+
+export fn wal_free(w: Handle) -> i64 {
+  let mut buf_u: u64 = 0u64
+  tether w as p, n {
+    buf_u = u64(ptr_get64(p, 0u64, n / 8u64))
+  }
+  r6_free(Handle(buf_u))
+  return r6_free(w)
+}
+
+export fn wal_len(w: Handle) -> u64 {
+  let mut out: u64 = 0u64
+  tether w as p, n {
+    out = u64(ptr_get64(p, 1u64, n / 8u64))
+  }
+  return out
+}
+
+export fn wal_buf(w: Handle) -> Handle {
+  let mut out: u64 = 0u64
+  tether w as p, n {
+    out = u64(ptr_get64(p, 0u64, n / 8u64))
+  }
+  return Handle(out)
+}
+
+fn wal_ensure(w: Handle, needed: u64) -> i64 {
+  let mut buf_u: u64 = 0u64
+  let mut cap: u64 = 0u64
+  tether w as p, n {
+    let qw: u64 = n / 8u64
+    buf_u = u64(ptr_get64(p, 0u64, qw))
+    cap = u64(ptr_get64(p, 2u64, qw))
+  }
+  if needed <= cap { return 0i64 }
+  let mut ncap: u64 = cap
+  while ncap < needed {
+    ncap = ncap * 2u64
+  }
+  let nbuf: Handle = r6_realloc(Handle(buf_u), ncap)
+  tether w as p, n {
+    let qw: u64 = n / 8u64
+    ptr_set64(p, 0u64, qw, i64(u64(nbuf)))
+    ptr_set64(p, 2u64, qw, i64(ncap))
+  }
+  return 0i64
+}
+
+export fn wal_append_frame(w: Handle, payload: Handle) -> u64 {
+  let fr: Handle = wal_frame_encode(payload)
+  let flen: u64 = r6_len(fr)
+  let cur: u64 = wal_len(w)
+  wal_ensure(w, cur + flen)
+  let buf: Handle = wal_buf(w)
+  s6_copy_bytes(buf, cur, fr, 0u64, flen)
+  r6_free(fr)
+  let next_len: u64 = cur + flen
+  tether w as p, n {
+    ptr_set64(p, 1u64, n / 8u64, i64(next_len))
+  }
+  return next_len
+}
+
+export fn wal_append_put(w: Handle, key: u64, val: u64) -> u64 {
+  let pay: Handle = r6_alloc(16u64)
+  s6_write_u64_le(pay, 0u64, key)
+  s6_write_u64_le(pay, 8u64, val)
+  let nlen: u64 = wal_append_frame(w, pay)
+  r6_free(pay)
+  return nlen
+}
+
+export fn wal_append_del(w: Handle, key: u64) -> u64 {
+  let pay: Handle = r6_alloc(8u64)
+  s6_write_u64_le(pay, 0u64, key)
+  let nlen: u64 = wal_append_frame(w, pay)
+  r6_free(pay)
+  return nlen
+}
+
+// --- Sorted 64-bit LSM Table with Bloom128 Filter ---
+// Header (40 bytes = 5 qwords):
+//   [0]=rows_h (4 qwords/row: key, state(1=live,0=tombstone), val, hlc_ms),
+//   [1]=len, [2]=cap, [3]=bloom128_h, [4]=bloom_rejects
+
+export fn table_new(init_cap: u64) -> Handle {
+  let cap: u64 = if init_cap < 16u64 { 16u64 } else { init_cap }
+  let rows: Handle = r6_alloc(cap * 32u64)
+  let bloom: Handle = bloom128_buf_new()
+  let hdr: Handle = r6_alloc(40u64)
+  tether hdr as p, n {
+    let qw: u64 = n / 8u64
+    ptr_set64(p, 0u64, qw, i64(u64(rows)))
+    ptr_set64(p, 1u64, qw, 0i64)
+    ptr_set64(p, 2u64, qw, i64(cap))
+    ptr_set64(p, 3u64, qw, i64(u64(bloom)))
+    ptr_set64(p, 4u64, qw, 0i64)
+  }
+  return hdr
+}
+
+export fn table_free(t: Handle) -> i64 {
+  let mut rows_u: u64 = 0u64
+  let mut bloom_u: u64 = 0u64
+  tether t as p, n {
+    let qw: u64 = n / 8u64
+    rows_u = u64(ptr_get64(p, 0u64, qw))
+    bloom_u = u64(ptr_get64(p, 3u64, qw))
+  }
+  r6_free(Handle(rows_u))
+  bloom128_buf_free(Handle(bloom_u))
+  return r6_free(t)
+}
+
+export fn table_len(t: Handle) -> u64 {
+  let mut out: u64 = 0u64
+  tether t as p, n {
+    out = u64(ptr_get64(p, 1u64, n / 8u64))
+  }
+  return out
+}
+
+export fn table_bloom_rejects(t: Handle) -> u64 {
+  let mut out: u64 = 0u64
+  tether t as p, n {
+    out = u64(ptr_get64(p, 4u64, n / 8u64))
+  }
+  return out
+}
+
+fn table_ensure(t: Handle, needed: u64) -> i64 {
+  let mut rows_u: u64 = 0u64
+  let mut cap: u64 = 0u64
+  tether t as p, n {
+    let qw: u64 = n / 8u64
+    rows_u = u64(ptr_get64(p, 0u64, qw))
+    cap = u64(ptr_get64(p, 2u64, qw))
+  }
+  if needed <= cap { return 0i64 }
+  let mut ncap: u64 = cap
+  while ncap < needed {
+    ncap = ncap * 2u64
+  }
+  let nrows: Handle = r6_realloc(Handle(rows_u), ncap * 32u64)
+  tether t as p, n {
+    let qw: u64 = n / 8u64
+    ptr_set64(p, 0u64, qw, i64(u64(nrows)))
+    ptr_set64(p, 2u64, qw, i64(ncap))
+  }
+  return 0i64
+}
+
+// Binary search for key in sorted 64-bit rows. Returns lower_bound index in [0..len].
+fn table_lower_bound(rows: Handle, len: u64, key: u64) -> u64 {
+  let mut lo: u64 = 0u64
+  let mut hi: u64 = len
+  tether rows as rp, rn {
+    let qw: u64 = rn / 8u64
+    while lo < hi {
+      let mid: u64 = lo + ((hi - lo) >> 1u64)
+      let mk: u64 = u64(ptr_get64(rp, mid * 4u64, qw))
+      if mk < key {
+        lo = mid + 1u64
+      } else {
+        hi = mid
+      }
+    }
+  }
+  return lo
+}
+
+fn table_upsert_internal(t: Handle, key: u64, state: u64, val: u64) -> i64 {
+  let ts: u64 = Clock::now_ms()
+  let len: u64 = table_len(t)
+  let mut rows_u: u64 = 0u64
+  let mut bloom_u: u64 = 0u64
+  tether t as p, n {
+    let qw: u64 = n / 8u64
+    rows_u = u64(ptr_get64(p, 0u64, qw))
+    bloom_u = u64(ptr_get64(p, 3u64, qw))
+  }
+  let pos: u64 = table_lower_bound(Handle(rows_u), len, key)
+  let mut exists: Bool = false
+  if pos < len {
+    tether Handle(rows_u) as rp, rn {
+      if u64(ptr_get64(rp, pos * 4u64, rn / 8u64)) == key {
+        exists = true
+      }
+    }
+  }
+  if exists {
+    tether Handle(rows_u) as rp, rn {
+      let qw: u64 = rn / 8u64
+      ptr_set64(rp, pos * 4u64 + 1u64, qw, i64(state))
+      ptr_set64(rp, pos * 4u64 + 2u64, qw, i64(val))
+      ptr_set64(rp, pos * 4u64 + 3u64, qw, i64(ts))
+    }
+    bloom128_buf_add(Handle(bloom_u), key)
+    return 0i64
+  }
+  table_ensure(t, len + 1u64)
+  tether t as p, n {
+    rows_u = u64(ptr_get64(p, 0u64, n / 8u64))
+  }
+  tether Handle(rows_u) as rp, rn {
+    let qw: u64 = rn / 8u64
+    let mut i: u64 = len
+    while i > pos {
+      let src_q: u64 = (i - 1u64) * 4u64
+      let dst_q: u64 = i * 4u64
+      ptr_set64(rp, dst_q, qw, ptr_get64(rp, src_q, qw))
+      ptr_set64(rp, dst_q + 1u64, qw, ptr_get64(rp, src_q + 1u64, qw))
+      ptr_set64(rp, dst_q + 2u64, qw, ptr_get64(rp, src_q + 2u64, qw))
+      ptr_set64(rp, dst_q + 3u64, qw, ptr_get64(rp, src_q + 3u64, qw))
+      i = i - 1u64
+    }
+    let dst_q: u64 = pos * 4u64
+    ptr_set64(rp, dst_q, qw, i64(key))
+    ptr_set64(rp, dst_q + 1u64, qw, i64(state))
+    ptr_set64(rp, dst_q + 2u64, qw, i64(val))
+    ptr_set64(rp, dst_q + 3u64, qw, i64(ts))
+  }
+  tether t as p, n {
+    ptr_set64(p, 1u64, n / 8u64, i64(len + 1u64))
+  }
+  bloom128_buf_add(Handle(bloom_u), key)
+  return 0i64
+}
+
+export fn table_put(t: Handle, key: u64, val: u64) -> i64 {
+  return table_upsert_internal(t, key, 1u64, val)
+}
+
+export fn table_del(t: Handle, key: u64) -> i64 {
+  return table_upsert_internal(t, key, 0u64, 0u64)
+}
+
+export fn table_get(t: Handle, key: u64) -> StorageRes {
+  let mut rows_u: u64 = 0u64
+  let mut len: u64 = 0u64
+  let mut bloom_u: u64 = 0u64
+  let mut rejects: u64 = 0u64
+  tether t as p, n {
+    let qw: u64 = n / 8u64
+    rows_u = u64(ptr_get64(p, 0u64, qw))
+    len = u64(ptr_get64(p, 1u64, qw))
+    bloom_u = u64(ptr_get64(p, 3u64, qw))
+    rejects = u64(ptr_get64(p, 4u64, qw))
+  }
+  if !bloom128_buf_test(Handle(bloom_u), key) {
+    tether t as p, n {
+      ptr_set64(p, 4u64, n / 8u64, i64(rejects + 1u64))
+    }
+    return StorageRes::ErrNotFound(key)
+  }
+  let pos: u64 = table_lower_bound(Handle(rows_u), len, key)
+  if pos >= len {
+    return StorageRes::ErrNotFound(key)
+  }
+  let mut found_k: u64 = 0u64
+  let mut state: u64 = 0u64
+  let mut val: u64 = 0u64
+  tether Handle(rows_u) as rp, rn {
+    let qw: u64 = rn / 8u64
+    found_k = u64(ptr_get64(rp, pos * 4u64, qw))
+    state = u64(ptr_get64(rp, pos * 4u64 + 1u64, qw))
+    val = u64(ptr_get64(rp, pos * 4u64 + 2u64, qw))
+  }
+  if found_k != key || state == 0u64 {
+    return StorageRes::ErrNotFound(key)
+  }
+  return StorageRes::Ok(val)
+}
+
+// Returns 4-field KvRow via hidden sret ABI (state: 0=tombstone, 1=live, 2=absent).
+export fn table_get_row(t: Handle, key: u64) -> KvRow {
+  let mut rows_u: u64 = 0u64
+  let mut len: u64 = 0u64
+  let mut bloom_u: u64 = 0u64
+  tether t as p, n {
+    let qw: u64 = n / 8u64
+    rows_u = u64(ptr_get64(p, 0u64, qw))
+    len = u64(ptr_get64(p, 1u64, qw))
+    bloom_u = u64(ptr_get64(p, 3u64, qw))
+  }
+  if !bloom128_buf_test(Handle(bloom_u), key) {
+    return KvRow { key: key, value: 0u64, hlc_ms: 0u64, state: 2u64 }
+  }
+  let pos: u64 = table_lower_bound(Handle(rows_u), len, key)
+  if pos >= len {
+    return KvRow { key: key, value: 0u64, hlc_ms: 0u64, state: 2u64 }
+  }
+  let mut fk: u64 = 0u64
+  let mut st: u64 = 2u64
+  let mut fv: u64 = 0u64
+  let mut fts: u64 = 0u64
+  tether Handle(rows_u) as rp, rn {
+    let qw: u64 = rn / 8u64
+    fk = u64(ptr_get64(rp, pos * 4u64, qw))
+    if fk == key {
+      st = u64(ptr_get64(rp, pos * 4u64 + 1u64, qw))
+      fv = u64(ptr_get64(rp, pos * 4u64 + 2u64, qw))
+      fts = u64(ptr_get64(rp, pos * 4u64 + 3u64, qw))
+    }
+  }
+  return KvRow { key: key, value: fv, hlc_ms: fts, state: st }
+}
+
+export fn table_get_plus(t: Handle, key: u64, delta: u64) -> StorageRes {
+  let v: u64 = table_get(t, key)?
+  return StorageRes::Ok(v + delta)
+}
+
+// Strict WAL replay into table using '?' propagation on CRC32 frame verification.
+export fn table_replay_wal_strict(t: Handle, wal_buf: Handle, limit: u64) -> StorageRes {
+  let mut off: u64 = 0u64
+  let mut applied: u64 = 0u64
+  while off < limit {
+    let next_off: u64 = wal_verify_frame_at(wal_buf, off, limit)?
+    let plen: u64 = s6_read_u32_le(wal_buf, off)
+    if plen == 16u64 {
+      let k: u64 = s6_read_u64_le(wal_buf, off + 8u64)
+      let v: u64 = s6_read_u64_le(wal_buf, off + 16u64)
+      table_put(t, k, v)
+    } else if plen == 8u64 {
+      let k: u64 = s6_read_u64_le(wal_buf, off + 8u64)
+      table_del(t, k)
+    } else {
+      return StorageRes::ErrInvalidFrame(off)
+    }
+    off = next_off
+    applied = applied + 1u64
+  }
+  return StorageRes::Ok(applied)
+}
+
+// Crash-recovery WAL replay: recovers valid prefix via '?' and replays it strictly.
+export fn table_replay_wal_recover(t: Handle, wal_buf: Handle, limit: u64) -> StorageRes {
+  let valid_bytes: u64 = wal_recover_prefix(wal_buf, limit)?
+  let applied: u64 = table_replay_wal_strict(t, wal_buf, valid_bytes)?
+  return StorageRes::Ok(applied)
+}
