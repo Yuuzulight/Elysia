@@ -1,0 +1,664 @@
+// Elysia Runelle 1.1.0: u64 Handle Helpers, Hex Codec, Framing, Sorted Packed Map & CLI Helpers
+module util
+
+extern fn r4_alloc(bytes: Int) -> Int
+extern fn r4_realloc(h: Int, new_bytes: Int) -> Int
+extern fn r4_free(h: Int) -> Int
+extern fn r4_len(h: Int) -> Int
+extern fn r4_get8(h: Int, idx: Int) -> Int
+extern fn r4_set8(h: Int, idx: Int, v: Int) -> Int
+extern fn r4_get32(h: Int, idx: Int) -> Int
+extern fn r4_set32(h: Int, idx: Int, v: Int) -> Int
+extern fn r4_copy(dst: Int, dst_off: Int, src: Int, src_off: Int, n: Int) -> Int
+extern fn r4_print_h(h: Int) -> Int
+extern fn r4_eprint_h(h: Int) -> Int
+extern fn r4_write(b: Int) -> Int
+
+// --- C11 Host Bridge (runtime/elysia_host_bridge.c) ---
+extern fn el_crc32(data_h: Int) -> Int
+extern fn el_crc32_slice(data_h: Int, off: Int, len: Int) -> Int
+extern fn el_bloom_bits_at(key_h: Int, key_off: Int, out_h: Int, out_off: Int) -> Int
+extern fn el_bloom_test_at(bloom_h: Int, bloom_off: Int, key_h: Int, key_off: Int) -> Int
+extern fn el_u64_parse(str_h: Int, out_h: Int) -> Int
+extern fn el_u64_to_str_at(buf_h: Int, off: Int) -> Int
+extern fn el_u64_cmp_at(a_h: Int, a_off: Int, b_h: Int, b_off: Int) -> Int
+extern fn el_u64_inc_at(buf_h: Int, off: Int) -> Int
+extern fn el_u64_is_max_at(buf_h: Int, off: Int) -> Int
+extern fn el_u64_is_zero_at(buf_h: Int, off: Int) -> Int
+extern fn el_u64_mod_i32(buf_h: Int, off: Int, m: Int) -> Int
+extern fn el_u64_lcg_next(seed_h: Int, off: Int) -> Int
+extern fn el_u64_lcg_mod(seed_h: Int, off: Int, m: Int) -> Int
+extern fn el_u64_fnv_mix_at(h_buf: Int, h_off: Int, x_buf: Int, x_off: Int) -> Int
+extern fn el_u64_mul_add_i32(out_h: Int, out_off: Int, a: Int, mul: Int, add: Int) -> Int
+extern fn el_buf_bsearch_u64(buf_h: Int, count: Int, stride: Int, key_h: Int, key_off: Int) -> Int
+extern fn el_sort_i32_buf(buf_h: Int, count: Int) -> Int
+extern fn el_now_unix_ms_at(out_h: Int, off: Int) -> Int
+extern fn el_mono_ns_at(out_h: Int, off: Int) -> Int
+extern fn el_mono_diff_ns(a_h: Int, a_off: Int, b_h: Int, b_off: Int) -> Int
+extern fn el_mono_diff_ms(a_h: Int, a_off: Int, b_h: Int, b_off: Int) -> Int
+extern fn el_rand_bytes(out_h: Int, off: Int, len: Int) -> Int
+extern fn el_env_get(name_h: Int) -> Int
+extern fn el_temp_dir() -> Int
+extern fn el_pid() -> Int
+extern fn el_mkdir_p(path_h: Int) -> Int
+extern fn el_file_read(path_h: Int) -> Int
+extern fn el_file_write(path_h: Int, data_h: Int) -> Int
+extern fn el_file_exists(path_h: Int) -> Int
+extern fn el_file_is_empty(path_h: Int) -> Int
+extern fn el_file_remove(path_h: Int) -> Int
+extern fn el_rm_rf(path_h: Int) -> Int
+extern fn el_list_dir(dir_h: Int) -> Int
+extern fn el_publish_atomic(dir_h: Int, name_h: Int, data_h: Int, tmp_name_h: Int, excl: Int) -> Int
+extern fn el_flock_try(path_h: Int) -> Int
+extern fn el_flock_close(lock_id: Int) -> Int
+extern fn el_wal_open(path_h: Int, trunc_len: Int) -> Int
+extern fn el_wal_append_sync(wal_id: Int, data_h: Int) -> Int
+extern fn el_wal_close(wal_id: Int) -> Int
+extern fn el_tcp_listen_addr(addr_h: Int) -> Int
+extern fn el_tcp_local_port(sock_id: Int) -> Int
+extern fn el_tcp_accept(listen_id: Int) -> Int
+extern fn el_tcp_connect_addr(addr_h: Int, timeout_ms: Int) -> Int
+extern fn el_tcp_write_all(sock_id: Int, data_h: Int) -> Int
+extern fn el_tcp_read_exact(sock_id: Int, nbytes: Int) -> Int
+extern fn el_tcp_shutdown_write(sock_id: Int) -> Int
+extern fn el_tcp_close(sock_id: Int) -> Int
+
+// --- Basic Integer & IO Helpers ---
+
+fn u_min(a: Int, b: Int) -> Int {
+  if a < b { return a }
+  return b
+}
+
+fn u_max(a: Int, b: Int) -> Int {
+  if a > b { return a }
+  return b
+}
+
+fn u_print_s(s: Int) -> Int {
+  return r4_print_h(s)
+}
+
+fn u_println_s(s: Int) -> Int {
+  r4_print_h(s)
+  r4_write(10)
+  return 0
+}
+
+fn u_println_lit(s: Int) -> Int {
+  r4_print_h(s)
+  r4_write(10)
+  r4_free(s)
+  return 0
+}
+
+fn u_eprint_lit(s: Int) -> Int {
+  r4_eprint_h(s)
+  r4_free(s)
+  return 0
+}
+
+fn u_eprintln_s(s: Int) -> Int {
+  r4_eprint_h(s)
+  let nl = r4_alloc(1)
+  r4_set8(nl, 0, 10)
+  r4_eprint_h(nl)
+  r4_free(nl)
+  return 0
+}
+
+fn u_eprintln_lit(s: Int) -> Int {
+  u_eprintln_s(s)
+  r4_free(s)
+  return 0
+}
+
+fn u_bytes_clone(src: Int) -> Int {
+  let n = r4_len(src)
+  let out = r4_alloc(n)
+  if n > 0 { r4_copy(out, 0, src, 0, n) }
+  return out
+}
+
+fn u_bytes_slice(src: Int, off: Int, len: Int) -> Int {
+  geis off >= 0 && len >= 0 && off + len <= r4_len(src)
+  let out = r4_alloc(len)
+  if len > 0 { r4_copy(out, 0, src, off, len) }
+  return out
+}
+
+fn u_bytes_eq_slice(a: Int, a_off: Int, b: Int, b_off: Int, len: Int) -> Int {
+  if a_off < 0 || b_off < 0 || len < 0 { return 0 }
+  if a_off + len > r4_len(a) || b_off + len > r4_len(b) { return 0 }
+  let mut i = 0
+  while i < len {
+    if r4_get8(a, a_off + i) != r4_get8(b, b_off + i) { return 0 }
+    i = i + 1
+  }
+  return 1
+}
+
+fn u_bytes_eq(a: Int, b: Int) -> Int {
+  let la = r4_len(a)
+  if la != r4_len(b) { return 0 }
+  return u_bytes_eq_slice(a, 0, b, 0, la)
+}
+
+fn u_eq_lit(s: Int, lit: Int) -> Int {
+  let eq = u_bytes_eq(s, lit)
+  r4_free(lit)
+  return eq
+}
+
+fn u_zero(h: Int, off: Int, n: Int) -> Int {
+  let mut i = 0
+  while i < n {
+    r4_set8(h, off + i, 0)
+    i = i + 1
+  }
+  return 0
+}
+
+// --- Little-Endian u32 & u64 Helpers ---
+
+fn u_rd_le32(h: Int, off: Int) -> Int {
+  let b0 = r4_get8(h, off)
+  let b1 = r4_get8(h, off + 1)
+  let b2 = r4_get8(h, off + 2)
+  let b3 = r4_get8(h, off + 3)
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+fn u_wr_le32(h: Int, off: Int, v: Int) -> Int {
+  r4_set8(h, off, v & 255)
+  r4_set8(h, off + 1, shr(v, 8) & 255)
+  r4_set8(h, off + 2, shr(v, 16) & 255)
+  r4_set8(h, off + 3, shr(v, 24) & 255)
+  return 0
+}
+
+fn u_buf_push_le32(b: Int, v: Int) -> Int {
+  buf_push_byte(b, v & 255)
+  buf_push_byte(b, shr(v, 8) & 255)
+  buf_push_byte(b, shr(v, 16) & 255)
+  buf_push_byte(b, shr(v, 24) & 255)
+  return 0
+}
+
+fn u_buf_push_bytes(b: Int, src: Int, off: Int, len: Int) -> Int {
+  if len <= 0 { return 0 }
+  return buf_push_slice(b, src, off, off + len)
+}
+
+fn u_buf_push_zeros(b: Int, n: Int) -> Int {
+  let mut i = 0
+  while i < n {
+    buf_push_byte(b, 0)
+    i = i + 1
+  }
+  return 0
+}
+
+fn u_rd_u64_lo(h: Int, off: Int) -> Int {
+  return u_rd_le32(h, off)
+}
+
+fn u_rd_u64_hi(h: Int, off: Int) -> Int {
+  return u_rd_le32(h, off + 4)
+}
+
+fn u_wr_u64_lo_hi(h: Int, off: Int, lo: Int, hi: Int) -> Int {
+  u_wr_le32(h, off, lo)
+  u_wr_le32(h, off + 4, hi)
+  return 0
+}
+
+fn u_wr_u64_u32(h: Int, off: Int, v: Int) -> Int {
+  u_wr_le32(h, off, v)
+  u_wr_le32(h, off + 4, 0)
+  return 0
+}
+
+fn u_wr_u64_max(h: Int, off: Int) -> Int {
+  u_wr_le32(h, off, -1)
+  u_wr_le32(h, off + 4, -1)
+  return 0
+}
+
+fn u64_new() -> Int {
+  let h = r4_alloc(8)
+  u_wr_u64_u32(h, 0, 0)
+  return h
+}
+
+fn u64_from_u32(v: Int) -> Int {
+  let h = r4_alloc(8)
+  u_wr_u64_u32(h, 0, v)
+  return h
+}
+
+fn u64_from_lo_hi(lo: Int, hi: Int) -> Int {
+  let h = r4_alloc(8)
+  u_wr_u64_lo_hi(h, 0, lo, hi)
+  return h
+}
+
+fn u64_max_new() -> Int {
+  let h = r4_alloc(8)
+  u_wr_u64_max(h, 0)
+  return h
+}
+
+fn u64_clone_at(src: Int, off: Int) -> Int {
+  let h = r4_alloc(8)
+  r4_copy(h, 0, src, off, 8)
+  return h
+}
+
+fn u64_copy_at(dst: Int, dst_off: Int, src: Int, src_off: Int) -> Int {
+  return r4_copy(dst, dst_off, src, src_off, 8)
+}
+
+fn u64_eq_at(a: Int, a_off: Int, b: Int, b_off: Int) -> Int {
+  return el_u64_cmp_at(a, a_off, b, b_off) == 0
+}
+
+fn u64_eq_u32_at(a: Int, off: Int, v: Int) -> Int {
+  return u_rd_le32(a, off) == v && u_rd_le32(a, off + 4) == 0
+}
+
+fn u_buf_push_u64_at(b: Int, src: Int, off: Int) -> Int {
+  return buf_push_slice(b, src, off, off + 8)
+}
+
+fn u_buf_push_u64_u32(b: Int, v: Int) -> Int {
+  u_buf_push_le32(b, v)
+  u_buf_push_le32(b, 0)
+  return 0
+}
+
+fn u_buf_push_u64_lo_hi(b: Int, lo: Int, hi: Int) -> Int {
+  u_buf_push_le32(b, lo)
+  u_buf_push_le32(b, hi)
+  return 0
+}
+
+fn u_buf_to_bytes_free(b: Int) -> Int {
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}
+
+// --- Hex Codec ---
+
+fn u_hex_digit(v: Int) -> Int {
+  if v < 10 { return 48 + v }
+  return 87 + v
+}
+
+fn u_hex_val(ch: Int) -> Int {
+  if ch >= 48 && ch <= 57 { return ch - 48 }
+  if ch >= 97 && ch <= 102 { return ch - 87 }
+  if ch >= 65 && ch <= 70 { return ch - 55 }
+  return -1
+}
+
+fn u_hex_encode(bytes_h: Int) -> Int {
+  let n = r4_len(bytes_h)
+  let out = r4_alloc(n * 2)
+  let mut i = 0
+  while i < n {
+    let b = r4_get8(bytes_h, i)
+    r4_set8(out, i * 2, u_hex_digit(shr(b, 4) & 15))
+    r4_set8(out, i * 2 + 1, u_hex_digit(b & 15))
+    i = i + 1
+  }
+  return out
+}
+
+// Decode exactly 64 hex digits into a 32-byte handle, or -1 if invalid.
+fn u_hex_decode_32(s: Int) -> Int {
+  if r4_len(s) != 64 { return -1 }
+  let out = r4_alloc(32)
+  let mut i = 0
+  while i < 32 {
+    let hi = u_hex_val(r4_get8(s, i * 2))
+    let lo = u_hex_val(r4_get8(s, i * 2 + 1))
+    if hi < 0 || lo < 0 {
+      r4_free(out)
+      return -1
+    }
+    r4_set8(out, i, (hi << 4) | lo)
+    i = i + 1
+  }
+  return out
+}
+
+// --- String / Path / CLI Arg Helpers ---
+
+fn u_str_from_u32(v: Int) -> Int {
+  let t = u64_from_u32(v)
+  let s = el_u64_to_str_at(t, 0)
+  r4_free(t)
+  return s
+}
+
+fn u_path_join(dir: Int, name: Int) -> Int {
+  let dl = r4_len(dir)
+  let nl = r4_len(name)
+  let mut need_sep = 0
+  if dl > 0 {
+    let last = r4_get8(dir, dl - 1)
+    if last != 47 && last != 92 { need_sep = 1 }
+  }
+  let out = r4_alloc(dl + need_sep + nl)
+  if dl > 0 { r4_copy(out, 0, dir, 0, dl) }
+  if need_sep != 0 { r4_set8(out, dl, 47) }
+  if nl > 0 { r4_copy(out, dl + need_sep, name, 0, nl) }
+  return out
+}
+
+fn u_path_join_lit(dir: Int, lit: Int) -> Int {
+  let p = u_path_join(dir, lit)
+  r4_free(lit)
+  return p
+}
+
+fn u_str_starts_with(s: Int, pfx: Int) -> Int {
+  let pl = r4_len(pfx)
+  if r4_len(s) < pl { return 0 }
+  return u_bytes_eq_slice(s, 0, pfx, 0, pl)
+}
+
+fn u_str_ends_with(s: Int, sfx: Int) -> Int {
+  let sl = r4_len(s)
+  let xl = r4_len(sfx)
+  if sl < xl { return 0 }
+  return u_bytes_eq_slice(s, sl - xl, sfx, 0, xl)
+}
+
+fn u_str_starts_lit(s: Int, lit: Int) -> Int {
+  let r = u_str_starts_with(s, lit)
+  r4_free(lit)
+  return r
+}
+
+fn u_str_ends_lit(s: Int, lit: Int) -> Int {
+  let r = u_str_ends_with(s, lit)
+  r4_free(lit)
+  return r
+}
+
+fn u_str_split_lines(s: Int) -> Int {
+  let v = vec_new()
+  let n = r4_len(s)
+  let mut start = 0
+  let mut i = 0
+  while i < n {
+    if r4_get8(s, i) == 10 {
+      if i > start {
+        vec_push(v, u_bytes_slice(s, start, i - start))
+      }
+      start = i + 1
+    }
+    i = i + 1
+  }
+  if n > start {
+    vec_push(v, u_bytes_slice(s, start, n - start))
+  }
+  return v
+}
+
+fn u_vec_free_handles(v: Int) -> Int {
+  let n = vec_len(v)
+  let mut i = 0
+  while i < n {
+    let h = vec_get(v, i)
+    if h > 0 { r4_free(h) }
+    i = i + 1
+  }
+  return vec_free(v)
+}
+
+fn u_cli_args() -> Int {
+  let n = io_argc()
+  let v = vec_with_cap(u_max(n, 4))
+  let mut i = 0
+  while i < n {
+    vec_push(v, io_argv(i))
+    i = i + 1
+  }
+  return v
+}
+
+// Parse exact canonical decimal u64 (no leading zeros except "0"), returns 1/0.
+fn u_parse_exact_u64(s: Int, out8: Int) -> Int {
+  if el_u64_parse(s, out8) == 0 { return 0 }
+  let canon = el_u64_to_str_at(out8, 0)
+  let ok = u_bytes_eq(s, canon)
+  r4_free(canon)
+  return ok
+}
+
+fn u_parse_i32_strict(s: Int, default_val: Int) -> Int {
+  let n = r4_len(s)
+  if n == 0 { return default_val }
+  let mut i = 0
+  let mut acc = 0
+  while i < n {
+    let c = r4_get8(s, i)
+    if c < 48 || c > 57 { return default_val }
+    if acc > 214748364 { return default_val }
+    acc = acc * 10 + (c - 48)
+    i = i + 1
+  }
+  return acc
+}
+
+// --- CRC32 Frame Codec (matches storage.rs::frame/scan) ---
+
+fn u_frame_bytes(data_h: Int) -> Int {
+  let n = r4_len(data_h)
+  let out = r4_alloc(12 + n)
+  u_wr_le32(out, 0, n)
+  let lc = el_crc32_slice(out, 0, 4)
+  u_wr_le32(out, 4, lc)
+  if n > 0 {
+    r4_copy(out, 8, data_h, 0, n)
+  }
+  let dc = el_crc32_slice(out, 8, n)
+  u_wr_le32(out, 8 + n, dc)
+  return out
+}
+
+fn u_frame_append(b: Int, data_h: Int, off: Int, len: Int) -> Int {
+  let hdr = r4_alloc(8)
+  u_wr_le32(hdr, 0, len)
+  let lc = el_crc32_slice(hdr, 0, 4)
+  u_wr_le32(hdr, 4, lc)
+  buf_push_str(b, hdr)
+  r4_free(hdr)
+  if len > 0 {
+    buf_push_slice(b, data_h, off, off + len)
+  }
+  let dc = el_crc32_slice(data_h, off, len)
+  u_buf_push_le32(b, dc)
+  return 0
+}
+
+// Validate frames in b[0..len]. Appends payload offsets & lengths to out_offs/out_lens.
+// Returns safe truncation byte offset >= 0 on success, or -1 on checksum error.
+fn u_scan_frames(b: Int, out_offs: Int, out_lens: Int) -> Int {
+  let total = r4_len(b)
+  let mut pos = 0
+  while total - pos >= 8 {
+    let hdr_crc = el_crc32_slice(b, pos, 4)
+    if hdr_crc != u_rd_le32(b, pos + 4) {
+      return -1
+    }
+    let n = u_rd_le32(b, pos)
+    if n < 0 { return -1 }
+    if total - pos - 8 < n { break }
+    if total - pos - 8 - n < 4 { break }
+    let pay_off = pos + 8
+    let pay_crc = el_crc32_slice(b, pay_off, n)
+    if pay_crc != u_rd_le32(b, pay_off + n) {
+      return -1
+    }
+    vec_push(out_offs, pay_off)
+    vec_push(out_lens, n)
+    pos = pos + 12 + n
+  }
+  return pos
+}
+
+// Unpack exactly one frame occupying all of b. Returns new byte handle or -1.
+fn u_unpack_one_frame(b: Int) -> Int {
+  let offs = vec_new()
+  let lens = vec_new()
+  let end = u_scan_frames(b, offs, lens)
+  let mut out = -1
+  if end == r4_len(b) && vec_len(offs) == 1 {
+    out = u_bytes_slice(b, vec_get(offs, 0), vec_get(lens, 0))
+  }
+  vec_free(offs)
+  vec_free(lens)
+  return out
+}
+
+// --- Sorted Packed Map (key = leading 8-byte LE u64, fixed row stride) ---
+// Header (16 bytes = 4 words): [0]=data_h, [1]=len, [2]=cap, [3]=stride
+
+fn pmap_new(stride: Int, init_cap: Int) -> Int {
+  geis stride >= 8
+  let mut cap = init_cap
+  if cap < 8 { cap = 8 }
+  let hdr = r4_alloc(16)
+  let data = r4_alloc(cap * stride)
+  r4_set32(hdr, 0, data)
+  r4_set32(hdr, 1, 0)
+  r4_set32(hdr, 2, cap)
+  r4_set32(hdr, 3, stride)
+  return hdr
+}
+
+fn pmap_free(m: Int) -> Int {
+  r4_free(r4_get32(m, 0))
+  return r4_free(m)
+}
+
+fn pmap_clear(m: Int) -> Int {
+  return r4_set32(m, 1, 0)
+}
+
+fn pmap_len(m: Int) -> Int {
+  return r4_get32(m, 1)
+}
+
+fn pmap_stride(m: Int) -> Int {
+  return r4_get32(m, 3)
+}
+
+fn pmap_data(m: Int) -> Int {
+  return r4_get32(m, 0)
+}
+
+fn pmap_clone(m: Int) -> Int {
+  let n = r4_get32(m, 1)
+  let stride = r4_get32(m, 3)
+  let mut cap = r4_get32(m, 2)
+  if cap < 8 { cap = 8 }
+  let hdr = r4_alloc(16)
+  let data = r4_alloc(cap * stride)
+  if n > 0 {
+    r4_copy(data, 0, r4_get32(m, 0), 0, n * stride)
+  }
+  r4_set32(hdr, 0, data)
+  r4_set32(hdr, 1, n)
+  r4_set32(hdr, 2, cap)
+  r4_set32(hdr, 3, stride)
+  return hdr
+}
+
+fn pmap_find(m: Int, key_h: Int, key_off: Int) -> Int {
+  return el_buf_bsearch_u64(r4_get32(m, 0), r4_get32(m, 1), r4_get32(m, 3), key_h, key_off)
+}
+
+fn pmap_ensure(m: Int, needed: Int) -> Int {
+  let mut cap = r4_get32(m, 2)
+  if needed > cap {
+    while cap < needed {
+      cap = cap * 2
+    }
+    let stride = r4_get32(m, 3)
+    let nd = r4_realloc(r4_get32(m, 0), cap * stride)
+    r4_set32(m, 0, nd)
+    r4_set32(m, 2, cap)
+  }
+  return 0
+}
+
+fn pmap_shift_right(data: Int, idx: Int, count: Int, stride: Int) -> Int {
+  let tail = (count - idx) * stride
+  if tail > 0 {
+    let mut i = tail - 1
+    let src_base = idx * stride
+    let dst_base = (idx + 1) * stride
+    while i >= 0 {
+      r4_set8(data, dst_base + i, r4_get8(data, src_base + i))
+      i = i - 1
+    }
+  }
+  return 0
+}
+
+// Fast shift right when inserting into packed map using temp copy for large moves.
+fn pmap_upsert(m: Int, row_h: Int, row_off: Int) -> Int {
+  let pos = pmap_find(m, row_h, row_off)
+  let stride = r4_get32(m, 3)
+  if pos >= 0 {
+    r4_copy(r4_get32(m, 0), pos * stride, row_h, row_off, stride)
+    return 0
+  }
+  let ins = (-pos) - 1
+  let n = r4_get32(m, 1)
+  pmap_ensure(m, n + 1)
+  let data = r4_get32(m, 0)
+  let tail = (n - ins) * stride
+  if tail > 0 {
+    let tmp = r4_alloc(tail)
+    r4_copy(tmp, 0, data, ins * stride, tail)
+    r4_copy(data, (ins + 1) * stride, tmp, 0, tail)
+    r4_free(tmp)
+  }
+  r4_copy(data, ins * stride, row_h, row_off, stride)
+  r4_set32(m, 1, n + 1)
+  return 1
+}
+
+// Append row known to have strictly greater key than existing last row (O(1)).
+fn pmap_push_sorted(m: Int, row_h: Int, row_off: Int) -> Int {
+  let n = r4_get32(m, 1)
+  let stride = r4_get32(m, 3)
+  pmap_ensure(m, n + 1)
+  let data = r4_get32(m, 0)
+  r4_copy(data, n * stride, row_h, row_off, stride)
+  r4_set32(m, 1, n + 1)
+  return 1
+}
+
+fn pmap_remove_at(m: Int, idx: Int) -> Int {
+  let n = r4_get32(m, 1)
+  let stride = r4_get32(m, 3)
+  geis idx >= 0 && idx < n
+  let data = r4_get32(m, 0)
+  let tail = (n - 1 - idx) * stride
+  if tail > 0 {
+    let tmp = r4_alloc(tail)
+    r4_copy(tmp, 0, data, (idx + 1) * stride, tail)
+    r4_copy(data, idx * stride, tmp, 0, tail)
+    r4_free(tmp)
+  }
+  r4_set32(m, 1, n - 1)
+  return 0
+}

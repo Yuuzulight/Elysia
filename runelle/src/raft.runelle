@@ -1,0 +1,748 @@
+// Elysia Runelle 1.1.0: Fixed-Group (3..5) Raft Consensus, Snapshot Chunking & Atomic Durable Node
+module raft
+
+const RF_ROLE_FOLLOWER: Int = 0
+const RF_ROLE_CANDIDATE: Int = 1
+const RF_ROLE_LEADER: Int = 2
+
+const RF_RPC_VOTE: Int = 0
+const RF_RPC_GRANTED: Int = 1
+const RF_RPC_APPEND: Int = 2
+const RF_RPC_INSTALL_SNAP: Int = 3
+const RF_RPC_PROGRESS: Int = 4
+const RF_RPC_ACK: Int = 5
+
+const RF_CHUNK: Int = 1024
+
+// Packet header (36 bytes = 9 words):
+//   [0]=from, [1]=to, [2]=term8_h, [3]=kind,
+//   [4]=a, [5]=b, [6]=c8_h (0 if unused), [7]=data_h (0 if unused), [8]=d (done flag)
+
+fn rf_pkt_new(from: Int, to: Int, term8_h: Int, kind: Int, a: Int, b: Int, c8_or_0: Int, data_or_0: Int) -> Int {
+  let p = r4_alloc(36)
+  r4_set32(p, 0, from)
+  r4_set32(p, 1, to)
+  r4_set32(p, 2, u64_clone_at(term8_h, 0))
+  r4_set32(p, 3, kind)
+  r4_set32(p, 4, a)
+  r4_set32(p, 5, b)
+  r4_set32(p, 6, if c8_or_0 > 0 { u64_clone_at(c8_or_0, 0) } else { 0 })
+  r4_set32(p, 7, if data_or_0 > 0 { u_bytes_clone(data_or_0) } else { 0 })
+  r4_set32(p, 8, 0)
+  return p
+}
+
+fn rf_pkt_set_done(p: Int, done: Int) -> Int {
+  r4_set32(p, 8, done)
+  return p
+}
+
+fn rf_pkt_clone(p: Int) -> Int {
+  let c = rf_pkt_new(
+    r4_get32(p, 0), r4_get32(p, 1), r4_get32(p, 2), r4_get32(p, 3),
+    r4_get32(p, 4), r4_get32(p, 5), r4_get32(p, 6), r4_get32(p, 7)
+  )
+  return rf_pkt_set_done(c, r4_get32(p, 8))
+}
+
+fn rf_pkt_free(p: Int) -> Int {
+  r4_free(r4_get32(p, 2))
+  let c = r4_get32(p, 6)
+  if c > 0 { r4_free(c) }
+  let d = r4_get32(p, 7)
+  if d > 0 { r4_free(d) }
+  return r4_free(p)
+}
+
+fn rf_pkts_free(v: Int) -> Int {
+  let n = vec_len(v)
+  let mut i = 0
+  while i < n {
+    rf_pkt_free(vec_get(v, i))
+    i = i + 1
+  }
+  return vec_free(v)
+}
+
+// Node header (72 bytes = 18 words):
+//   [0]=id, [1]=n, [2]=term8_h, [3]=has_vote, [4]=vote,
+//   [5]=role, [6]=elapsed8_h,
+//   [7]=hist_buf (byte handle), [8]=hist_len (entries), [9]=hist_cap (entries),
+//   [10]=snap_idx, [11]=snap_term8_h, [12]=snap_bytes_h,
+//   [13]=inc_idx, [14]=inc_term8_h, [15]=inc_bytes_h,
+//   [16]=offsets_h (n*4 bytes), [17]=commit, [18]=matched_h (n*4 bytes) -> 76 bytes (19 words)!
+
+fn rf_node_new(id: Int, n: Int) -> Int {
+  geis n >= 3 && n <= 5 && id >= 0 && id < n
+  let nd = r4_alloc(76)
+  r4_set32(nd, 0, id)
+  r4_set32(nd, 1, n)
+  r4_set32(nd, 2, u64_new())
+  r4_set32(nd, 3, 0)
+  r4_set32(nd, 4, 0)
+  r4_set32(nd, 5, RF_ROLE_FOLLOWER)
+  r4_set32(nd, 6, u64_new())
+  r4_set32(nd, 7, r4_alloc(16 * 16))
+  r4_set32(nd, 8, 0)
+  r4_set32(nd, 9, 16)
+  r4_set32(nd, 10, 0)
+  r4_set32(nd, 11, u64_new())
+  r4_set32(nd, 12, r4_alloc(0))
+  r4_set32(nd, 13, 0)
+  r4_set32(nd, 14, u64_new())
+  r4_set32(nd, 15, r4_alloc(0))
+  let offs = r4_alloc(n * 4)
+  let mat = r4_alloc(n * 4)
+  let mut i = 0
+  while i < n {
+    r4_set32(offs, i, 0)
+    r4_set32(mat, i, 0)
+    i = i + 1
+  }
+  r4_set32(nd, 16, offs)
+  r4_set32(nd, 17, 0)
+  r4_set32(nd, 18, mat)
+  return nd
+}
+
+fn rf_node_free(nd: Int) -> Int {
+  r4_free(r4_get32(nd, 2))
+  r4_free(r4_get32(nd, 6))
+  r4_free(r4_get32(nd, 7))
+  r4_free(r4_get32(nd, 11))
+  r4_free(r4_get32(nd, 12))
+  r4_free(r4_get32(nd, 14))
+  r4_free(r4_get32(nd, 15))
+  r4_free(r4_get32(nd, 16))
+  r4_free(r4_get32(nd, 18))
+  return r4_free(nd)
+}
+
+fn rf_node_clone(src: Int) -> Int {
+  let n = r4_get32(src, 1)
+  let nd = r4_alloc(76)
+  r4_set32(nd, 0, r4_get32(src, 0))
+  r4_set32(nd, 1, n)
+  r4_set32(nd, 2, u64_clone_at(r4_get32(src, 2), 0))
+  r4_set32(nd, 3, r4_get32(src, 3))
+  r4_set32(nd, 4, r4_get32(src, 4))
+  r4_set32(nd, 5, r4_get32(src, 5))
+  r4_set32(nd, 6, u64_clone_at(r4_get32(src, 6), 0))
+  let hlen = r4_get32(src, 8)
+  let hcap = u_max(16, r4_get32(src, 9))
+  let hbuf = r4_alloc(hcap * 16)
+  if hlen > 0 { r4_copy(hbuf, 0, r4_get32(src, 7), 0, hlen * 16) }
+  r4_set32(nd, 7, hbuf)
+  r4_set32(nd, 8, hlen)
+  r4_set32(nd, 9, hcap)
+  r4_set32(nd, 10, r4_get32(src, 10))
+  r4_set32(nd, 11, u64_clone_at(r4_get32(src, 11), 0))
+  r4_set32(nd, 12, u_bytes_clone(r4_get32(src, 12)))
+  r4_set32(nd, 13, r4_get32(src, 13))
+  r4_set32(nd, 14, u64_clone_at(r4_get32(src, 14), 0))
+  r4_set32(nd, 15, u_bytes_clone(r4_get32(src, 15)))
+  r4_set32(nd, 16, u_bytes_clone(r4_get32(src, 16)))
+  r4_set32(nd, 17, r4_get32(src, 17))
+  r4_set32(nd, 18, u_bytes_clone(r4_get32(src, 18)))
+  return nd
+}
+
+fn rf_hist_ensure(nd: Int, needed: Int) -> Int {
+  let mut cap = r4_get32(nd, 9)
+  if needed > cap {
+    while cap < needed { cap = cap * 2 }
+    let nb = r4_realloc(r4_get32(nd, 7), cap * 16)
+    r4_set32(nd, 7, nb)
+    r4_set32(nd, 9, cap)
+  }
+  return 0
+}
+
+fn rf_role(nd: Int) -> Int { return r4_get32(nd, 5) }
+fn rf_term_h(nd: Int) -> Int { return r4_get32(nd, 2) }
+fn rf_commit(nd: Int) -> Int { return r4_get32(nd, 17) }
+fn rf_hist_buf(nd: Int) -> Int { return r4_get32(nd, 7) }
+fn rf_hist_len(nd: Int) -> Int { return r4_get32(nd, 8) }
+fn rf_snap_idx(nd: Int) -> Int { return r4_get32(nd, 10) }
+fn rf_snap_term_h(nd: Int) -> Int { return r4_get32(nd, 11) }
+fn rf_snap_bytes_h(nd: Int) -> Int { return r4_get32(nd, 12) }
+fn rf_has_vote(nd: Int) -> Int { return r4_get32(nd, 3) }
+fn rf_voted_for(nd: Int) -> Int {
+  if r4_get32(nd, 3) == 0 { return -1 }
+  return r4_get32(nd, 4)
+}
+fn rf_log_len(nd: Int) -> Int { return r4_get32(nd, 8) - r4_get32(nd, 10) }
+
+fn rf_reset_incoming(nd: Int) -> Int {
+  r4_set32(nd, 13, 0)
+  u_wr_u64_u32(r4_get32(nd, 14), 0, 0)
+  r4_free(r4_get32(nd, 15))
+  r4_set32(nd, 15, r4_alloc(0))
+  return 0
+}
+
+fn rf_fill_i32(h: Int, n: Int, v: Int) -> Int {
+  let mut i = 0
+  while i < n {
+    r4_set32(h, i, v)
+    i = i + 1
+  }
+  return 0
+}
+
+fn rf_last_term_into(nd: Int, out8: Int) -> Int {
+  let hlen = r4_get32(nd, 8)
+  if hlen == 0 {
+    u_wr_u64_u32(out8, 0, 0)
+  } else {
+    r4_copy(out8, 0, r4_get32(nd, 7), (hlen - 1) * 16, 8)
+  }
+  return hlen
+}
+
+fn rf_propose_at(nd: Int, val8_h: Int, val_off: Int) -> Int {
+  if r4_get32(nd, 5) != RF_ROLE_LEADER { return 0 }
+  let hlen = r4_get32(nd, 8)
+  rf_hist_ensure(nd, hlen + 1)
+  let hbuf = r4_get32(nd, 7)
+  r4_copy(hbuf, hlen * 16, r4_get32(nd, 2), 0, 8)
+  r4_copy(hbuf, hlen * 16 + 8, val8_h, val_off, 8)
+  let new_len = hlen + 1
+  r4_set32(nd, 8, new_len)
+  r4_set32(r4_get32(nd, 18), r4_get32(nd, 0), new_len)
+  return new_len
+}
+
+fn rf_propose_u32(nd: Int, val: Int) -> Int {
+  let vh = u64_from_u32(val)
+  let r = rf_propose_at(nd, vh, 0)
+  r4_free(vh)
+  return r
+}
+
+fn rf_heartbeat(nd: Int) -> Int {
+  let out = vec_new()
+  let id = r4_get32(nd, 0)
+  let n = r4_get32(nd, 1)
+  let term = r4_get32(nd, 2)
+  let sidx = r4_get32(nd, 10)
+  let sterm = r4_get32(nd, 11)
+  let sbytes = r4_get32(nd, 12)
+  let slen = r4_len(sbytes)
+  let offs = r4_get32(nd, 16)
+  let mat = r4_get32(nd, 18)
+  let hbuf = r4_get32(nd, 7)
+  let hlen = r4_get32(nd, 8)
+  let commit = r4_get32(nd, 17)
+
+  let mut i = 0
+  while i < n {
+    if i != id {
+      if r4_get32(mat, i) < sidx {
+        let off = r4_get32(offs, i)
+        let end = u_min(off + RF_CHUNK, slen)
+        let chunk = u_bytes_slice(sbytes, off, end - off)
+        let done = if end == slen { 1 } else { 0 }
+        vec_push(out, rf_pkt_set_done(rf_pkt_new(id, i, term, RF_RPC_INSTALL_SNAP, sidx, off, sterm, chunk), done))
+        r4_free(chunk)
+      } else {
+        let suffix_len = (hlen - sidx) * 16
+        let suffix = r4_alloc(suffix_len)
+        if suffix_len > 0 {
+          r4_copy(suffix, 0, hbuf, sidx * 16, suffix_len)
+        }
+        vec_push(out, rf_pkt_new(id, i, term, RF_RPC_APPEND, sidx, commit, sterm, suffix))
+        r4_free(suffix)
+      }
+    }
+    i = i + 1
+  }
+  return out
+}
+
+fn rf_compact(nd: Int) -> Int {
+  let commit = r4_get32(nd, 17)
+  let sidx = r4_get32(nd, 10)
+  if commit <= sidx { return 0 }
+  let hbuf = r4_get32(nd, 7)
+  r4_set32(nd, 10, commit)
+  r4_copy(r4_get32(nd, 11), 0, hbuf, (commit - 1) * 16, 8)
+  r4_free(r4_get32(nd, 12))
+  let sb = r4_alloc(commit * 16)
+  r4_copy(sb, 0, hbuf, 0, commit * 16)
+  r4_set32(nd, 12, sb)
+  rf_fill_i32(r4_get32(nd, 16), r4_get32(nd, 1), 0)
+  return 0
+}
+
+fn rf_tick(nd: Int) -> Int {
+  if r4_get32(nd, 5) == RF_ROLE_LEADER {
+    return rf_heartbeat(nd)
+  }
+  let elapsed = r4_get32(nd, 6)
+  el_u64_inc_at(elapsed, 0)
+  let id = r4_get32(nd, 0)
+  let n = r4_get32(nd, 1)
+  let term = r4_get32(nd, 2)
+  let thresh = 6 + 3 * ((id + el_u64_mod_i32(term, 0, n)) % n)
+  let t8 = u64_from_u32(thresh)
+  let need_elect = (el_u64_cmp_at(elapsed, 0, t8, 0) >= 0)
+  r4_free(t8)
+  if need_elect == 0 {
+    return vec_new()
+  }
+  el_u64_inc_at(term, 0)
+  rf_reset_incoming(nd)
+  u_wr_u64_u32(elapsed, 0, 0)
+  r4_set32(nd, 3, 1)
+  r4_set32(nd, 4, id)
+  r4_set32(nd, 5, RF_ROLE_CANDIDATE)
+  let mat = r4_get32(nd, 18)
+  rf_fill_i32(mat, n, 0)
+  r4_set32(mat, id, 1)
+
+  let last_t = u64_new()
+  let last_l = rf_last_term_into(nd, last_t)
+  let out = vec_new()
+  let mut i = 0
+  while i < n {
+    if i != id {
+      vec_push(out, rf_pkt_new(id, i, term, RF_RPC_VOTE, last_l, 0, last_t, 0))
+    }
+    i = i + 1
+  }
+  r4_free(last_t)
+  return out
+}
+
+fn rf_receive(nd: Int, pkt: Int) -> Int {
+  let id = r4_get32(nd, 0)
+  geis r4_get32(pkt, 1) == id
+  let from = r4_get32(pkt, 0)
+  let pterm = r4_get32(pkt, 2)
+  let my_term = r4_get32(nd, 2)
+  let n = r4_get32(nd, 1)
+  let out = vec_new()
+
+  let tcmp = el_u64_cmp_at(pterm, 0, my_term, 0)
+  if tcmp < 0 {
+    vec_push(out, rf_pkt_new(id, from, my_term, RF_RPC_ACK, 0, 0, 0, 0))
+    return out
+  }
+  if tcmp > 0 {
+    rf_reset_incoming(nd)
+    u64_copy_at(my_term, 0, pterm, 0)
+    r4_set32(nd, 3, 0)
+    r4_set32(nd, 4, 0)
+    r4_set32(nd, 5, RF_ROLE_FOLLOWER)
+  }
+
+  let kind = r4_get32(pkt, 3)
+  let elapsed = r4_get32(nd, 6)
+  let hbuf = r4_get32(nd, 7)
+  let hlen = r4_get32(nd, 8)
+  let commit = r4_get32(nd, 17)
+
+  if kind == RF_RPC_VOTE {
+    let cand_t = r4_get32(pkt, 6)
+    let cand_l = r4_get32(pkt, 4)
+    let my_lt = u64_new()
+    let my_ll = rf_last_term_into(nd, my_lt)
+    let lcmp = el_u64_cmp_at(cand_t, 0, my_lt, 0)
+    r4_free(my_lt)
+    let up_to_date = (lcmp > 0 || (lcmp == 0 && cand_l >= my_ll))
+    let can_vote = (r4_get32(nd, 3) == 0 || r4_get32(nd, 4) == from)
+    if up_to_date != 0 && can_vote != 0 {
+      r4_set32(nd, 3, 1)
+      r4_set32(nd, 4, from)
+      u_wr_u64_u32(elapsed, 0, 0)
+      vec_push(out, rf_pkt_new(id, from, my_term, RF_RPC_GRANTED, 0, 0, 0, 0))
+    }
+    return out
+  }
+
+  if kind == RF_RPC_GRANTED {
+    if r4_get32(nd, 5) == RF_ROLE_CANDIDATE {
+      let mat = r4_get32(nd, 18)
+      r4_set32(mat, from, 1)
+      let mut votes = 0
+      let mut i = 0
+      while i < n {
+        votes = votes + r4_get32(mat, i)
+        i = i + 1
+      }
+      if votes > (n / 2) {
+        rf_fill_i32(r4_get32(nd, 16), n, 0)
+        r4_set32(nd, 5, RF_ROLE_LEADER)
+        rf_fill_i32(mat, n, 0)
+        r4_set32(mat, id, hlen)
+        vec_free(out)
+        return rf_heartbeat(nd)
+      }
+    }
+    return out
+  }
+
+  if kind == RF_RPC_APPEND {
+    let base = r4_get32(pkt, 4)
+    let base_term = r4_get32(pkt, 6)
+    let pcommit = r4_get32(pkt, 5)
+    let suffix = r4_get32(pkt, 7)
+    let s_cnt = r4_len(suffix) / 16
+    r4_set32(nd, 5, RF_ROLE_FOLLOWER)
+    u_wr_u64_u32(elapsed, 0, 0)
+
+    if base > hlen { return out }
+    if base > 0 && u64_eq_at(hbuf, (base - 1) * 16, base_term, 0) == 0 { return out }
+    if pcommit < base || (pcommit - base) > s_cnt { return out }
+
+    let protected = if commit > base { commit - base } else { 0 }
+    if protected > s_cnt { return out }
+    if protected > 0 && u_bytes_eq_slice(hbuf, base * 16, suffix, 0, protected * 16) == 0 {
+      return out
+    }
+    let new_len = base + s_cnt
+    let mut same_prefix = 0
+    if (hlen - base) >= s_cnt {
+      if s_cnt == 0 || u_bytes_eq_slice(hbuf, base * 16, suffix, 0, s_cnt * 16) != 0 {
+        same_prefix = 1
+      }
+    }
+    if same_prefix == 0 {
+      rf_hist_ensure(nd, new_len)
+      if s_cnt > 0 {
+        r4_copy(r4_get32(nd, 7), base * 16, suffix, 0, s_cnt * 16)
+      }
+      r4_set32(nd, 8, new_len)
+    }
+    if pcommit > commit { r4_set32(nd, 17, pcommit) }
+    vec_push(out, rf_pkt_new(id, from, my_term, RF_RPC_ACK, new_len, 0, 0, 0))
+    return out
+  }
+
+  if kind == RF_RPC_PROGRESS {
+    let p_idx = r4_get32(pkt, 4)
+    let p_off = r4_get32(pkt, 5)
+    if r4_get32(nd, 5) == RF_ROLE_LEADER &&
+       p_idx == r4_get32(nd, 10) &&
+       p_off >= 0 &&
+       p_off < r4_len(r4_get32(nd, 12)) &&
+       (p_off % RF_CHUNK) == 0 {
+      r4_set32(r4_get32(nd, 16), from, p_off)
+    }
+    return out
+  }
+
+  if kind == RF_RPC_INSTALL_SNAP {
+    let s_idx = r4_get32(pkt, 4)
+    let s_term = r4_get32(pkt, 6)
+    let s_off = r4_get32(pkt, 5)
+    let s_data = r4_get32(pkt, 7)
+    let s_done = r4_get32(pkt, 8)
+    let dlen = r4_len(s_data)
+    if s_idx <= 0 || s_idx > 134217727 { return out }
+    let total = s_idx * 16
+    if s_idx < r4_get32(nd, 13) ||
+       el_u64_is_zero_at(s_term, 0) != 0 ||
+       el_u64_cmp_at(s_term, 0, my_term, 0) > 0 ||
+       s_off < 0 || s_off >= total ||
+       (s_off % RF_CHUNK) != 0 {
+      return out
+    }
+    let rem = total - s_off
+    let exp_len = u_min(RF_CHUNK, rem)
+    let exp_done = if dlen == rem { 1 } else { 0 }
+    if dlen != exp_len || s_done != exp_done { return out }
+
+    r4_set32(nd, 5, RF_ROLE_FOLLOWER)
+    u_wr_u64_u32(elapsed, 0, 0)
+    if s_idx <= commit {
+      if u64_eq_at(hbuf, (s_idx - 1) * 16, s_term, 0) != 0 {
+        vec_push(out, rf_pkt_new(id, from, my_term, RF_RPC_ACK, s_idx, 0, 0, 0))
+      }
+      return out
+    }
+    let inc_idx = r4_get32(nd, 13)
+    let inc_term = r4_get32(nd, 14)
+    if s_off == 0 && (s_idx != inc_idx || u64_eq_at(s_term, 0, inc_term, 0) == 0) {
+      r4_set32(nd, 13, s_idx)
+      u64_copy_at(inc_term, 0, s_term, 0)
+      r4_free(r4_get32(nd, 15))
+      r4_set32(nd, 15, r4_alloc(0))
+    }
+    let cur_idx = r4_get32(nd, 13)
+    let cur_bytes = r4_get32(nd, 15)
+    let cur_len = r4_len(cur_bytes)
+    if cur_idx != s_idx || u64_eq_at(inc_term, 0, s_term, 0) == 0 || s_off != cur_len {
+      let prog_off = if cur_idx == s_idx && u64_eq_at(inc_term, 0, s_term, 0) != 0 { cur_len } else { 0 }
+      vec_push(out, rf_pkt_new(id, from, my_term, RF_RPC_PROGRESS, s_idx, prog_off, 0, 0))
+      return out
+    }
+    let next_bytes = r4_alloc(cur_len + dlen)
+    if cur_len > 0 { r4_copy(next_bytes, 0, cur_bytes, 0, cur_len) }
+    if dlen > 0 { r4_copy(next_bytes, cur_len, s_data, 0, dlen) }
+    r4_free(cur_bytes)
+    r4_set32(nd, 15, next_bytes)
+    if s_done == 0 {
+      vec_push(out, rf_pkt_new(id, from, my_term, RF_RPC_PROGRESS, s_idx, r4_len(next_bytes), 0, 0))
+      return out
+    }
+    // Complete snapshot: take ownership from incoming.
+    let snap_bytes = next_bytes
+    r4_set32(nd, 13, 0)
+    u_wr_u64_u32(inc_term, 0, 0)
+    r4_set32(nd, 15, r4_alloc(0))
+
+    if u64_eq_at(snap_bytes, (s_idx - 1) * 16, s_term, 0) == 0 ||
+       (commit > 0 && u_bytes_eq_slice(snap_bytes, 0, hbuf, 0, commit * 16) == 0) {
+      r4_free(snap_bytes)
+      return out
+    }
+    let mut keep_tail = 0
+    if hlen >= s_idx && u64_eq_at(hbuf, (s_idx - 1) * 16, s_term, 0) != 0 {
+      keep_tail = hlen - s_idx
+    }
+    let new_hlen = s_idx + keep_tail
+    let new_hcap = u_max(16, new_hlen)
+    let new_hbuf = r4_alloc(new_hcap * 16)
+    r4_copy(new_hbuf, 0, snap_bytes, 0, s_idx * 16)
+    if keep_tail > 0 {
+      r4_copy(new_hbuf, s_idx * 16, hbuf, s_idx * 16, keep_tail * 16)
+    }
+    r4_free(hbuf)
+    r4_set32(nd, 7, new_hbuf)
+    r4_set32(nd, 8, new_hlen)
+    r4_set32(nd, 9, new_hcap)
+    r4_set32(nd, 10, s_idx)
+    u64_copy_at(r4_get32(nd, 11), 0, s_term, 0)
+    r4_free(r4_get32(nd, 12))
+    r4_set32(nd, 12, snap_bytes)
+    r4_set32(nd, 17, s_idx)
+    vec_push(out, rf_pkt_new(id, from, my_term, RF_RPC_ACK, s_idx, 0, 0, 0))
+    return out
+  }
+
+  if kind == RF_RPC_ACK {
+    if r4_get32(nd, 5) == RF_ROLE_LEADER {
+      let ack_idx = r4_get32(pkt, 4)
+      let mat = r4_get32(nd, 18)
+      if ack_idx > r4_get32(mat, from) {
+        r4_set32(mat, from, ack_idx)
+      }
+      let tmp = u_bytes_clone(mat)
+      el_sort_i32_buf(tmp, n)
+      let q = r4_get32(tmp, (n - 1) / 2)
+      r4_free(tmp)
+      if q > commit && u64_eq_at(hbuf, (q - 1) * 16, my_term, 0) != 0 {
+        r4_set32(nd, 17, q)
+      }
+    }
+    return out
+  }
+  return out
+}
+
+// Checkpoint format matching raft.rs:
+//   [0..8] term, [8..16] vote (or n if none), [16..24] commit,
+//   [24..32] snapshot.index, [32..40] snapshot.term, [40..] history entries (16 bytes each)
+fn rf_checkpoint(nd: Int) -> Int {
+  let hlen = r4_get32(nd, 8)
+  let out = r4_alloc(40 + hlen * 16)
+  r4_copy(out, 0, r4_get32(nd, 2), 0, 8)
+  let v = if r4_get32(nd, 3) != 0 { r4_get32(nd, 4) } else { r4_get32(nd, 1) }
+  u_wr_u64_u32(out, 8, v)
+  u_wr_u64_u32(out, 16, r4_get32(nd, 17))
+  u_wr_u64_u32(out, 24, r4_get32(nd, 10))
+  r4_copy(out, 32, r4_get32(nd, 11), 0, 8)
+  if hlen > 0 {
+    r4_copy(out, 40, r4_get32(nd, 7), 0, hlen * 16)
+  }
+  return out
+}
+
+fn rf_restore_slice(id: Int, n: Int, b: Int, off: Int, len: Int) -> Int {
+  if len < 40 || ((len - 40) % 16) != 0 { return -1 }
+  let nd = rf_node_new(id, n)
+  r4_copy(r4_get32(nd, 2), 0, b, off, 8)
+  let vote = u_rd_le32(b, off + 8)
+  if vote < n && u_rd_le32(b, off + 12) == 0 {
+    r4_set32(nd, 3, 1)
+    r4_set32(nd, 4, vote)
+  }
+  let commit = u_rd_le32(b, off + 16)
+  let sidx = u_rd_le32(b, off + 24)
+  let hlen = (len - 40) / 16
+  if sidx > hlen || commit > hlen {
+    rf_node_free(nd)
+    return -1
+  }
+  r4_set32(nd, 17, commit)
+  r4_set32(nd, 10, sidx)
+  r4_copy(r4_get32(nd, 11), 0, b, off + 32, 8)
+  r4_free(r4_get32(nd, 12))
+  let sb = r4_alloc(sidx * 16)
+  if sidx > 0 { r4_copy(sb, 0, b, off + 40, sidx * 16) }
+  r4_set32(nd, 12, sb)
+  rf_hist_ensure(nd, hlen)
+  if hlen > 0 { r4_copy(r4_get32(nd, 7), 0, b, off + 40, hlen * 16) }
+  r4_set32(nd, 8, hlen)
+  return nd
+}
+
+fn rf_restore(id: Int, n: Int, b: Int) -> Int {
+  return rf_restore_slice(id, n, b, 0, r4_len(b))
+}
+
+// --- Durable Raft Node (BLAKE3-checked atomic RAFT image) ---
+// Header (12 bytes): [0]=dir_h, [1]=node_h, [2]=failed
+
+fn rf_dur_save(dir: Int, nd: Int) -> Int {
+  let ck = rf_checkpoint(nd)
+  let clen = r4_len(ck)
+  let pay = r4_alloc(2 + clen)
+  r4_set8(pay, 0, r4_get32(nd, 0) & 255)
+  r4_set8(pay, 1, r4_get32(nd, 1) & 255)
+  r4_copy(pay, 2, ck, 0, clen)
+  r4_free(ck)
+  let hash = blake3_hash(pay)
+  let img = r4_alloc(32 + r4_len(pay))
+  r4_copy(img, 0, hash, 0, 32)
+  r4_copy(img, 32, pay, 0, r4_len(pay))
+  r4_free(hash)
+  r4_free(pay)
+  let name = "RAFT"
+  let tmp = "RAFT.tmp"
+  let rc = el_publish_atomic(dir, name, img, tmp, 0)
+  r4_free(name)
+  r4_free(tmp)
+  r4_free(img)
+  return rc
+}
+
+fn rf_dur_open(dir_in: Int, id: Int, n: Int) -> Int {
+  if el_mkdir_p(dir_in) != 0 { return -1 }
+  let dir = u_bytes_clone(dir_in)
+  let rpath = u_path_join_lit(dir, "RAFT")
+  let raw = el_file_read(rpath)
+  r4_free(rpath)
+  let mut nd = -1
+  if raw == -2 {
+    nd = rf_node_new(id, n)
+    if rf_dur_save(dir, nd) != 0 {
+      rf_node_free(nd)
+      r4_free(dir)
+      return -1
+    }
+  } else if raw < 0 {
+    r4_free(dir)
+    return -1
+  } else {
+    let rlen = r4_len(raw)
+    if rlen < 74 || r4_get8(raw, 32) != (id & 255) || r4_get8(raw, 33) != (n & 255) {
+      r4_free(raw)
+      r4_free(dir)
+      return -1
+    }
+    let pay = u_bytes_slice(raw, 32, rlen - 32)
+    let got_h = u_bytes_slice(raw, 0, 32)
+    r4_free(raw)
+    let exp_h = blake3_hash(pay)
+    let ok_h = ct_eq(got_h, exp_h)
+    r4_free(got_h)
+    r4_free(exp_h)
+    if ok_h == 0 {
+      r4_free(pay)
+      r4_free(dir)
+      return -1
+    }
+    nd = rf_restore_slice(id, n, pay, 2, r4_len(pay) - 2)
+    r4_free(pay)
+    if nd < 0 {
+      r4_free(dir)
+      return -1
+    }
+  }
+  let d = r4_alloc(12)
+  r4_set32(d, 0, dir)
+  r4_set32(d, 1, nd)
+  r4_set32(d, 2, 0)
+  return d
+}
+
+fn rf_dur_close(d: Int) -> Int {
+  rf_node_free(r4_get32(d, 1))
+  r4_free(r4_get32(d, 0))
+  return r4_free(d)
+}
+
+fn rf_dur_node(d: Int) -> Int {
+  return r4_get32(d, 1)
+}
+
+fn rf_dur_changed(old: Int, next: Int) -> Int {
+  if u64_eq_at(r4_get32(old, 2), 0, r4_get32(next, 2), 0) == 0 { return 1 }
+  if r4_get32(old, 3) != r4_get32(next, 3) { return 1 }
+  if r4_get32(old, 4) != r4_get32(next, 4) { return 1 }
+  if r4_get32(old, 17) != r4_get32(next, 17) { return 1 }
+  if r4_get32(old, 10) != r4_get32(next, 10) { return 1 }
+  let hl = r4_get32(old, 8)
+  if hl != r4_get32(next, 8) { return 1 }
+  if hl > 0 && u_bytes_eq_slice(r4_get32(old, 7), 0, r4_get32(next, 7), 0, hl * 16) == 0 {
+    return 1
+  }
+  return 0
+}
+
+fn rf_dur_commit_next(d: Int, next: Int) -> Int {
+  let old = r4_get32(d, 1)
+  if rf_dur_changed(old, next) != 0 {
+    r4_set32(d, 2, 1)
+    if rf_dur_save(r4_get32(d, 0), next) != 0 {
+      rf_node_free(next)
+      return -1
+    }
+    r4_set32(d, 2, 0)
+  }
+  rf_node_free(old)
+  r4_set32(d, 1, next)
+  return 0
+}
+
+fn rf_dur_tick(d: Int) -> Int {
+  if r4_get32(d, 2) != 0 { return -1 }
+  let next = rf_node_clone(r4_get32(d, 1))
+  let pkts = rf_tick(next)
+  if rf_dur_commit_next(d, next) != 0 {
+    rf_pkts_free(pkts)
+    return -1
+  }
+  return pkts
+}
+
+fn rf_dur_receive(d: Int, pkt: Int) -> Int {
+  if r4_get32(d, 2) != 0 { return -1 }
+  let next = rf_node_clone(r4_get32(d, 1))
+  let pkts = rf_receive(next, pkt)
+  if rf_dur_commit_next(d, next) != 0 {
+    rf_pkts_free(pkts)
+    return -1
+  }
+  return pkts
+}
+
+fn rf_dur_propose_at(d: Int, val8_h: Int, val_off: Int) -> Int {
+  if r4_get32(d, 2) != 0 { return -1 }
+  let next = rf_node_clone(r4_get32(d, 1))
+  let idx = rf_propose_at(next, val8_h, val_off)
+  if rf_dur_commit_next(d, next) != 0 {
+    return -1
+  }
+  return idx
+}
+
+fn rf_dur_compact(d: Int) -> Int {
+  if r4_get32(d, 2) != 0 { return -1 }
+  let next = rf_node_clone(r4_get32(d, 1))
+  rf_compact(next)
+  return rf_dur_commit_next(d, next)
+}

@@ -1,0 +1,19 @@
+# Elysia Deterministic Storage, Sync & Raft Lab (Runelle 1.2.0)
+name = elysia
+version = 1.1.0
+edition = 2026
+min_runelle = 1.2.0
+out = target/elysia
+entry = src/main.runelle
+stdlib mem buf vec str io blake3 crypto
+runtime portable
+c_src runtime/elysia_host_bridge.c
+cflags -I../include
+ldflags -ldl -lm
+lib src/util.runelle
+lib src/storage.runelle
+lib src/sync.runelle
+lib src/peer.runelle
+lib src/raft.runelle
+lib src/sim.runelle
+test tests/unit_test.runelle

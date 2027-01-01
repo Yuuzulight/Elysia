@@ -1,0 +1,1000 @@
+// Elysia Runelle 1.1.0: Durable LSM/WAL Storage Engine (exact ELYSST01 / ELYMAN01 / CRC32 format)
+module storage
+
+// Row layout inside MemTable & Table pmap (stride = 17):
+//   [0..8]  key (LE u64)
+//   [8]     has_val (1 = live value, 0 = tombstone)
+//   [9..17] val (LE u64)
+const ST_ROW_STRIDE: Int = 17
+
+// Table header (8 bytes = 2 words): [0]=pmap_h, [1]=bloom16_h
+fn st_table_new(rows_pmap: Int) -> Int {
+  let bloom = r4_alloc(16)
+  u_zero(bloom, 0, 16)
+  let tmp = r4_alloc(16)
+  let data = pmap_data(rows_pmap)
+  let n = pmap_len(rows_pmap)
+  let mut i = 0
+  while i < n {
+    el_bloom_bits_at(data, i * ST_ROW_STRIDE, tmp, 0)
+    let mut b = 0
+    while b < 16 {
+      r4_set8(bloom, b, r4_get8(bloom, b) | r4_get8(tmp, b))
+      b = b + 1
+    }
+    i = i + 1
+  }
+  r4_free(tmp)
+  let t = r4_alloc(8)
+  r4_set32(t, 0, rows_pmap)
+  r4_set32(t, 1, bloom)
+  return t
+}
+
+fn st_table_free(t: Int) -> Int {
+  pmap_free(r4_get32(t, 0))
+  r4_free(r4_get32(t, 1))
+  return r4_free(t)
+}
+
+fn st_table_rows(t: Int) -> Int {
+  return r4_get32(t, 0)
+}
+
+fn st_table_bloom(t: Int) -> Int {
+  return r4_get32(t, 1)
+}
+
+// Returns 0 = not in table, 1 = tombstone, 2 = live value (written to out_val8).
+fn st_table_lookup(t: Int, key_h: Int, key_off: Int, out_val8: Int) -> Int {
+  let bloom = r4_get32(t, 1)
+  if el_bloom_test_at(bloom, 0, key_h, key_off) == 0 {
+    return 0
+  }
+  let rows = r4_get32(t, 0)
+  let idx = pmap_find(rows, key_h, key_off)
+  if idx < 0 { return 0 }
+  let data = pmap_data(rows)
+  let off = idx * ST_ROW_STRIDE
+  if r4_get8(data, off + 8) == 0 {
+    return 1
+  }
+  r4_copy(out_val8, 0, data, off + 9, 8)
+  return 2
+}
+
+// Encode a single WAL/SST record frame: [len][crc][k8 (+ v8 if live)][crc].
+fn st_encode_record(key_h: Int, key_off: Int, has_val: Int, val_h: Int, val_off: Int) -> Int {
+  let pay_len = if has_val != 0 { 16 } else { 8 }
+  let pay = r4_alloc(pay_len)
+  r4_copy(pay, 0, key_h, key_off, 8)
+  if has_val != 0 {
+    r4_copy(pay, 8, val_h, val_off, 8)
+  }
+  let fr = u_frame_bytes(pay)
+  r4_free(pay)
+  return fr
+}
+
+fn st_encode_record_into(dst_buf: Int, key_h: Int, key_off: Int, has_val: Int, val_h: Int, val_off: Int) -> Int {
+  let fr = st_encode_record(key_h, key_off, has_val, val_h, val_off)
+  buf_push_str(dst_buf, fr)
+  r4_free(fr)
+  return 0
+}
+
+// Encode Table into ELYSST01 bytes (64-row CRC32-framed blocks, 16-byte Bloom, sparse index, footer).
+fn st_table_encode(t: Int) -> Int {
+  let rows = r4_get32(t, 0)
+  let data = pmap_data(rows)
+  let n = pmap_len(rows)
+  let image = buf_with_cap(u_max(64, n * 32))
+  let index = buf_with_cap(64)
+  let block = buf_with_cap(2048)
+
+  let mut i = 0
+  while i < n {
+    let roff = i * ST_ROW_STRIDE
+    if (i % 64) == 0 {
+      if buf_len(block) > 0 {
+        let bb = buf_to_str(block)
+        u_frame_append(image, bb, 0, r4_len(bb))
+        r4_free(bb)
+        buf_clear(block)
+      }
+      u_buf_push_u64_at(index, data, roff)
+      u_buf_push_u64_u32(index, buf_len(image))
+    }
+    st_encode_record_into(block, data, roff, r4_get8(data, roff + 8), data, roff + 9)
+    i = i + 1
+  }
+  if buf_len(block) > 0 {
+    let bb = buf_to_str(block)
+    u_frame_append(image, bb, 0, r4_len(bb))
+    r4_free(bb)
+  }
+  buf_free(block)
+
+  let bloom = r4_get32(t, 1)
+  u_frame_append(image, bloom, 0, 16)
+  let idx_bytes = u_buf_to_bytes_free(index)
+  u_frame_append(image, idx_bytes, 0, r4_len(idx_bytes))
+  r4_free(idx_bytes)
+  let footer = "ELYSST01"
+  u_frame_append(image, footer, 0, 8)
+  r4_free(footer)
+
+  return u_buf_to_bytes_free(image)
+}
+
+// Parse and validate ELYSST01 SSTable bytes. Returns Table handle >= 1, or -1 on corruption.
+fn st_table_parse(bytes_h: Int) -> Int {
+  let blks_off = vec_new()
+  let blks_len = vec_new()
+  let end = u_scan_frames(bytes_h, blks_off, blks_len)
+  let nblks = vec_len(blks_off)
+  if end != r4_len(bytes_h) || nblks < 3 {
+    vec_free(blks_off)
+    vec_free(blks_len)
+    return -1
+  }
+  let ndata = nblks - 3
+  let bloom_off = vec_get(blks_off, ndata)
+  let bloom_len = vec_get(blks_len, ndata)
+  let idx_off = vec_get(blks_off, ndata + 1)
+  let idx_len = vec_get(blks_len, ndata + 1)
+  let ftr_off = vec_get(blks_off, ndata + 2)
+  let ftr_len = vec_get(blks_len, ndata + 2)
+  let magic = "ELYSST01"
+  let magic_ok = (ftr_len == 8 && u_bytes_eq_slice(bytes_h, ftr_off, magic, 0, 8) != 0)
+  r4_free(magic)
+  if bloom_len != 16 || magic_ok == 0 || idx_len != 16 * ndata {
+    vec_free(blks_off)
+    vec_free(blks_len)
+    return -1
+  }
+
+  let map = pmap_new(ST_ROW_STRIDE, u_max(8, ndata * 16))
+  let row_tmp = r4_alloc(ST_ROW_STRIDE)
+  let prev_k = u64_new()
+  let mut has_prev = 0
+  let mut expected_off = 0
+  let mut ok = 1
+
+  let mut i = 0
+  while i < ndata && ok != 0 {
+    let b_off = vec_get(blks_off, i)
+    let b_len = vec_get(blks_len, i)
+    let blk_slice = u_bytes_slice(bytes_h, b_off, b_len)
+    let r_offs = vec_new()
+    let r_lens = vec_new()
+    let rend = u_scan_frames(blk_slice, r_offs, r_lens)
+    let nrows = vec_len(r_offs)
+    let idx_entry = idx_off + i * 16
+    if rend != b_len || nrows == 0 || nrows > 64 || u64_eq_u32_at(bytes_h, idx_entry + 8, expected_off) == 0 {
+      ok = 0
+    } else {
+      expected_off = expected_off + b_len + 12
+      let mut j = 0
+      while j < nrows && ok != 0 {
+        let ro = vec_get(r_offs, j)
+        let rl = vec_get(r_lens, j)
+        if rl != 8 && rl != 16 {
+          ok = 0
+        } else {
+          r4_copy(row_tmp, 0, blk_slice, ro, 8)
+          if rl == 16 {
+            r4_set8(row_tmp, 8, 1)
+            r4_copy(row_tmp, 9, blk_slice, ro + 8, 8)
+          } else {
+            r4_set8(row_tmp, 8, 0)
+            u_zero(row_tmp, 9, 8)
+          }
+          if j == 0 && u64_eq_at(bytes_h, idx_entry, row_tmp, 0) == 0 {
+            ok = 0
+          } else if has_prev != 0 && el_u64_cmp_at(prev_k, 0, row_tmp, 0) >= 0 {
+            ok = 0
+          } else {
+            u64_copy_at(prev_k, 0, row_tmp, 0)
+            has_prev = 1
+            pmap_push_sorted(map, row_tmp, 0)
+          }
+        }
+        j = j + 1
+      }
+    }
+    vec_free(r_offs)
+    vec_free(r_lens)
+    r4_free(blk_slice)
+    i = i + 1
+  }
+  r4_free(prev_k)
+  r4_free(row_tmp)
+
+  if ok == 0 {
+    pmap_free(map)
+    vec_free(blks_off)
+    vec_free(blks_len)
+    return -1
+  }
+  let tbl = st_table_new(map)
+  if u_bytes_eq_slice(bytes_h, bloom_off, st_table_bloom(tbl), 0, 16) == 0 {
+    st_table_free(tbl)
+    vec_free(blks_off)
+    vec_free(blks_len)
+    return -1
+  }
+  vec_free(blks_off)
+  vec_free(blks_len)
+  return tbl
+}
+
+// Merge tables oldest-first in vec range [start .. end), optionally dropping tombstones.
+fn st_table_compact(tables_vec: Int, start: Int, end: Int, drop_tombstones: Int) -> Int {
+  let merged = pmap_new(ST_ROW_STRIDE, 32)
+  let mut i = start
+  while i < end {
+    let t = vec_get(tables_vec, i)
+    let rows = st_table_rows(t)
+    let data = pmap_data(rows)
+    let n = pmap_len(rows)
+    let mut j = 0
+    while j < n {
+      pmap_upsert(merged, data, j * ST_ROW_STRIDE)
+      j = j + 1
+    }
+    i = i + 1
+  }
+  if drop_tombstones != 0 {
+    let live = pmap_new(ST_ROW_STRIDE, u_max(8, pmap_len(merged)))
+    let data = pmap_data(merged)
+    let n = pmap_len(merged)
+    let mut j = 0
+    while j < n {
+      let off = j * ST_ROW_STRIDE
+      if r4_get8(data, off + 8) != 0 {
+        pmap_push_sorted(live, data, off)
+      }
+      j = j + 1
+    }
+    pmap_free(merged)
+    return st_table_new(live)
+  }
+  return st_table_new(merged)
+}
+
+// --- Version / MANIFEST-N / CURRENT / Cleanup ---
+// Version header (24 bytes): [0]=gen8_h, [1]=wal8_h, [2]=run_lvls_vec, [3]=run_ids_vec (each elem is u64 handle)
+
+fn st_ver_new(gen_h: Int, wal_h: Int) -> Int {
+  let v = r4_alloc(16)
+  r4_set32(v, 0, gen_h)
+  r4_set32(v, 1, wal_h)
+  r4_set32(v, 2, vec_new())
+  r4_set32(v, 3, vec_new())
+  return v
+}
+
+fn st_ver_free(v: Int) -> Int {
+  r4_free(r4_get32(v, 0))
+  r4_free(r4_get32(v, 1))
+  vec_free(r4_get32(v, 2))
+  u_vec_free_handles(r4_get32(v, 3))
+  return r4_free(v)
+}
+
+fn st_ver_clone(v: Int) -> Int {
+  let nv = st_ver_new(u64_clone_at(r4_get32(v, 0), 0), u64_clone_at(r4_get32(v, 1), 0))
+  let lvls = r4_get32(v, 2)
+  let ids = r4_get32(v, 3)
+  let nlvls = r4_get32(nv, 2)
+  let nids = r4_get32(nv, 3)
+  let n = vec_len(lvls)
+  let mut i = 0
+  while i < n {
+    vec_push(nlvls, vec_get(lvls, i))
+    vec_push(nids, u64_clone_at(vec_get(ids, i), 0))
+    i = i + 1
+  }
+  return nv
+}
+
+fn st_ver_runs_len(v: Int) -> Int {
+  return vec_len(r4_get32(v, 2))
+}
+
+fn st_ver_truncate_runs(v: Int, keep: Int) -> Int {
+  let lvls = r4_get32(v, 2)
+  let ids = r4_get32(v, 3)
+  while vec_len(lvls) > keep {
+    vec_pop(lvls)
+    r4_free(vec_pop(ids))
+  }
+  return 0
+}
+
+fn st_publish_pending(dir: Int, name: Int, data: Int) -> Int {
+  let tmp = "PENDING"
+  let rc = el_publish_atomic(dir, name, data, tmp, 1)
+  r4_free(tmp)
+  return rc
+}
+
+fn st_ver_commit(v: Int, dir: Int) -> Int {
+  let b = buf_with_cap(64)
+  let magic = "ELYMAN01"
+  buf_push_str(b, magic)
+  r4_free(magic)
+  let gen = r4_get32(v, 0)
+  let wal = r4_get32(v, 1)
+  u_buf_push_u64_at(b, gen, 0)
+  u_buf_push_u64_at(b, wal, 0)
+  let lvls = r4_get32(v, 2)
+  let ids = r4_get32(v, 3)
+  let n = vec_len(lvls)
+  let mut i = 0
+  while i < n {
+    buf_push_byte(b, vec_get(lvls, i))
+    u_buf_push_u64_at(b, vec_get(ids, i), 0)
+    i = i + 1
+  }
+  let pay = u_buf_to_bytes_free(b)
+  let mframe = u_frame_bytes(pay)
+  r4_free(pay)
+  let gen_str = el_u64_to_str_at(gen, 0)
+  let pfx = "MANIFEST-"
+  let mname = str_concat(pfx, gen_str)
+  r4_free(pfx)
+  r4_free(gen_str)
+  let rc1 = st_publish_pending(dir, mname, mframe)
+  r4_free(mname)
+  r4_free(mframe)
+  if rc1 != 0 { return -1 }
+
+  let cframe = u_frame_bytes(gen)
+  let cname = "CURRENT"
+  let rc2 = st_publish_pending(dir, cname, cframe)
+  r4_free(cname)
+  r4_free(cframe)
+  return rc2
+}
+
+fn st_ver_load(dir: Int, current_raw: Int) -> Int {
+  let gen = u_unpack_one_frame(current_raw)
+  if gen < 0 || r4_len(gen) != 8 {
+    if gen > 0 { r4_free(gen) }
+    return -1
+  }
+  let gen_str = el_u64_to_str_at(gen, 0)
+  let pfx = "MANIFEST-"
+  let mname = str_concat(pfx, gen_str)
+  r4_free(pfx)
+  r4_free(gen_str)
+  let mpath = u_path_join(dir, mname)
+  r4_free(mname)
+  let mraw = el_file_read(mpath)
+  r4_free(mpath)
+  if mraw < 0 {
+    r4_free(gen)
+    return -1
+  }
+  let mp = u_unpack_one_frame(mraw)
+  r4_free(mraw)
+  if mp < 0 || r4_len(mp) < 24 {
+    if mp > 0 { r4_free(mp) }
+    r4_free(gen)
+    return -1
+  }
+  let magic = "ELYMAN01"
+  let mok = u_bytes_eq_slice(mp, 0, magic, 0, 8)
+  r4_free(magic)
+  let mlen = r4_len(mp)
+  if mok == 0 || u64_eq_at(mp, 8, gen, 0) == 0 || ((mlen - 24) % 9) != 0 {
+    r4_free(mp)
+    r4_free(gen)
+    return -1
+  }
+  let wal = u64_clone_at(mp, 16)
+  if el_u64_is_zero_at(wal, 0) != 0 || el_u64_cmp_at(wal, 0, gen, 0) > 0 {
+    r4_free(wal)
+    r4_free(mp)
+    r4_free(gen)
+    return -1
+  }
+  let ver = st_ver_new(gen, wal)
+  let lvls = r4_get32(ver, 2)
+  let ids = r4_get32(ver, 3)
+  let mut prev_lvl = 2
+  let mut off = 24
+  while off < mlen {
+    let lvl = r4_get8(mp, off)
+    let id = u64_clone_at(mp, off + 1)
+    if lvl > prev_lvl || el_u64_is_zero_at(id, 0) != 0 || el_u64_cmp_at(id, 0, gen, 0) > 0 {
+      r4_free(id)
+      r4_free(mp)
+      st_ver_free(ver)
+      return -1
+    }
+    let mut dup = 0
+    let mut j = 0
+    while j < vec_len(ids) {
+      if u64_eq_at(vec_get(ids, j), 0, id, 0) != 0 { dup = 1 }
+      j = j + 1
+    }
+    if dup != 0 {
+      r4_free(id)
+      r4_free(mp)
+      st_ver_free(ver)
+      return -1
+    }
+    prev_lvl = lvl
+    vec_push(lvls, lvl)
+    vec_push(ids, id)
+    off = off + 9
+  }
+  r4_free(mp)
+  return ver
+}
+
+fn st_ver_has_run_id(v: Int, id8: Int) -> Int {
+  let ids = r4_get32(v, 3)
+  let n = vec_len(ids)
+  let mut i = 0
+  while i < n {
+    if u64_eq_at(vec_get(ids, i), 0, id8, 0) != 0 { return 1 }
+    i = i + 1
+  }
+  return 0
+}
+
+fn st_ver_cleanup(v: Int, dir: Int) -> Int {
+  let listing = el_list_dir(dir)
+  if listing < 0 { return -1 }
+  let names = u_str_split_lines(listing)
+  r4_free(listing)
+  let tmp_id = u64_new()
+  let gen = r4_get32(v, 0)
+  let wal = r4_get32(v, 1)
+  let n = vec_len(names)
+  let mut i = 0
+  while i < n {
+    let name = vec_get(names, i)
+    let mut stale = 0
+    if u_eq_lit(name, "PENDING") != 0 {
+      stale = 1
+    } else if u_str_starts_lit(name, "MANIFEST-") != 0 {
+      let rest = str_slice(name, 9, r4_len(name))
+      if u_parse_exact_u64(rest, tmp_id) != 0 && u64_eq_at(tmp_id, 0, gen, 0) == 0 {
+        stale = 1
+      }
+      r4_free(rest)
+    } else if u_str_ends_lit(name, ".wal") != 0 {
+      let rest = str_slice(name, 0, r4_len(name) - 4)
+      if u_parse_exact_u64(rest, tmp_id) != 0 && u64_eq_at(tmp_id, 0, wal, 0) == 0 {
+        stale = 1
+      }
+      r4_free(rest)
+    } else if u_str_ends_lit(name, ".sst") != 0 {
+      let rest = str_slice(name, 0, r4_len(name) - 4)
+      if u_parse_exact_u64(rest, tmp_id) != 0 && st_ver_has_run_id(v, tmp_id) == 0 {
+        stale = 1
+      }
+      r4_free(rest)
+    }
+    if stale != 0 {
+      let p = u_path_join(dir, name)
+      el_file_remove(p)
+      r4_free(p)
+    }
+    i = i + 1
+  }
+  r4_free(tmp_id)
+  u_vec_free_handles(names)
+  return 0
+}
+
+fn st_check_fresh_dir(dir: Int) -> Int {
+  let listing = el_list_dir(dir)
+  if listing < 0 { return -1 }
+  let names = u_str_split_lines(listing)
+  r4_free(listing)
+  let mut ok = 1
+  let n = vec_len(names)
+  let mut i = 0
+  while i < n && ok != 0 {
+    let name = vec_get(names, i)
+    if u_eq_lit(name, "LOCK") != 0 || u_eq_lit(name, "PENDING") != 0 || u_eq_lit(name, "MANIFEST-1") != 0 {
+      // Allowed residual before CURRENT exists.
+    } else if u_eq_lit(name, "1.wal") != 0 {
+      let p = u_path_join(dir, name)
+      if el_file_is_empty(p) == 0 { ok = 0 }
+      r4_free(p)
+    } else {
+      ok = 0
+    }
+    i = i + 1
+  }
+  u_vec_free_handles(names)
+  if ok != 0 { return 0 }
+  return -1
+}
+
+// --- Store Struct ---
+// Header (32 bytes = 8 words):
+//   [0]=dir_h, [1]=version_h, [2]=wal_slot, [3]=mem_pmap,
+//   [4]=runs_vec (vec of Table handles), [5]=failed, [6]=crash_at, [7]=lock_slot
+
+fn st_open(dir_in: Int) -> Int {
+  if r4_len(dir_in) == 0 { return -1 }
+  if el_mkdir_p(dir_in) != 0 { return -1 }
+  let dir = u_bytes_clone(dir_in)
+  let lock_path = u_path_join_lit(dir, "LOCK")
+  let lock_slot = el_flock_try(lock_path)
+  r4_free(lock_path)
+  if lock_slot <= 0 {
+    r4_free(dir)
+    return -1
+  }
+
+  let cur_path = u_path_join_lit(dir, "CURRENT")
+  let cur_raw = el_file_read(cur_path)
+  r4_free(cur_path)
+  let mut ver = -1
+  if cur_raw == -2 {
+    if st_check_fresh_dir(dir) != 0 {
+      el_flock_close(lock_slot)
+      r4_free(dir)
+      return -1
+    }
+    ver = st_ver_new(u64_from_u32(1), u64_from_u32(1))
+    st_ver_cleanup(ver, dir)
+    let empty = r4_alloc(0)
+    let w1 = "1.wal"
+    let rc_w = st_publish_pending(dir, w1, empty)
+    r4_free(w1)
+    r4_free(empty)
+    if rc_w != 0 || st_ver_commit(ver, dir) != 0 {
+      st_ver_free(ver)
+      el_flock_close(lock_slot)
+      r4_free(dir)
+      return -1
+    }
+  } else if cur_raw < 0 {
+    el_flock_close(lock_slot)
+    r4_free(dir)
+    return -1
+  } else {
+    ver = st_ver_load(dir, cur_raw)
+    r4_free(cur_raw)
+    if ver < 0 {
+      el_flock_close(lock_slot)
+      r4_free(dir)
+      return -1
+    }
+  }
+
+  let runs = vec_new()
+  let ids = r4_get32(ver, 3)
+  let nruns = vec_len(ids)
+  let mut i = 0
+  while i < nruns {
+    let id_str = el_u64_to_str_at(vec_get(ids, i), 0)
+    let sfx = ".sst"
+    let sname = str_concat(id_str, sfx)
+    r4_free(id_str)
+    r4_free(sfx)
+    let spath = u_path_join(dir, sname)
+    r4_free(sname)
+    let sraw = el_file_read(spath)
+    r4_free(spath)
+    if sraw < 0 {
+      let mut j = 0
+      while j < vec_len(runs) { st_table_free(vec_get(runs, j)); j = j + 1 }
+      vec_free(runs)
+      st_ver_free(ver)
+      el_flock_close(lock_slot)
+      r4_free(dir)
+      return -1
+    }
+    let tbl = st_table_parse(sraw)
+    r4_free(sraw)
+    if tbl < 0 {
+      let mut j = 0
+      while j < vec_len(runs) { st_table_free(vec_get(runs, j)); j = j + 1 }
+      vec_free(runs)
+      st_ver_free(ver)
+      el_flock_close(lock_slot)
+      r4_free(dir)
+      return -1
+    }
+    vec_push(runs, tbl)
+    i = i + 1
+  }
+
+  let wal_str = el_u64_to_str_at(r4_get32(ver, 1), 0)
+  let wsfx = ".wal"
+  let wname = str_concat(wal_str, wsfx)
+  r4_free(wal_str)
+  r4_free(wsfx)
+  let wpath = u_path_join(dir, wname)
+  r4_free(wname)
+  let wraw = el_file_read(wpath)
+  if wraw < 0 {
+    r4_free(wpath)
+    let mut j = 0
+    while j < vec_len(runs) { st_table_free(vec_get(runs, j)); j = j + 1 }
+    vec_free(runs)
+    st_ver_free(ver)
+    el_flock_close(lock_slot)
+    r4_free(dir)
+    return -1
+  }
+  let r_offs = vec_new()
+  let r_lens = vec_new()
+  let wend = u_scan_frames(wraw, r_offs, r_lens)
+  let mem = pmap_new(ST_ROW_STRIDE, u_max(16, vec_len(r_offs)))
+  let mut wok = (wend >= 0)
+  if wok != 0 {
+    let row_tmp = r4_alloc(ST_ROW_STRIDE)
+    let mut j = 0
+    while j < vec_len(r_offs) && wok != 0 {
+      let ro = vec_get(r_offs, j)
+      let rl = vec_get(r_lens, j)
+      if rl != 8 && rl != 16 {
+        wok = 0
+      } else {
+        r4_copy(row_tmp, 0, wraw, ro, 8)
+        if rl == 16 {
+          r4_set8(row_tmp, 8, 1)
+          r4_copy(row_tmp, 9, wraw, ro + 8, 8)
+        } else {
+          r4_set8(row_tmp, 8, 0)
+          u_zero(row_tmp, 9, 8)
+        }
+        pmap_upsert(mem, row_tmp, 0)
+      }
+      j = j + 1
+    }
+    r4_free(row_tmp)
+  }
+  let wlen = r4_len(wraw)
+  vec_free(r_offs)
+  vec_free(r_lens)
+  r4_free(wraw)
+  if wok == 0 {
+    r4_free(wpath)
+    pmap_free(mem)
+    let mut j = 0
+    while j < vec_len(runs) { st_table_free(vec_get(runs, j)); j = j + 1 }
+    vec_free(runs)
+    st_ver_free(ver)
+    el_flock_close(lock_slot)
+    r4_free(dir)
+    return -1
+  }
+  let trunc_len = if wend < wlen { wend } else { -1 }
+  let wal_slot = el_wal_open(wpath, trunc_len)
+  r4_free(wpath)
+  if wal_slot <= 0 {
+    pmap_free(mem)
+    let mut j = 0
+    while j < vec_len(runs) { st_table_free(vec_get(runs, j)); j = j + 1 }
+    vec_free(runs)
+    st_ver_free(ver)
+    el_flock_close(lock_slot)
+    r4_free(dir)
+    return -1
+  }
+
+  st_ver_cleanup(ver, dir)
+
+  let s = r4_alloc(32)
+  r4_set32(s, 0, dir)
+  r4_set32(s, 1, ver)
+  r4_set32(s, 2, wal_slot)
+  r4_set32(s, 3, mem)
+  r4_set32(s, 4, runs)
+  r4_set32(s, 5, 0)
+  r4_set32(s, 6, 0)
+  r4_set32(s, 7, lock_slot)
+  return s
+}
+
+fn st_close(s: Int) -> Int {
+  el_wal_close(r4_get32(s, 2))
+  el_flock_close(r4_get32(s, 7))
+  pmap_free(r4_get32(s, 3))
+  let runs = r4_get32(s, 4)
+  let mut i = 0
+  while i < vec_len(runs) {
+    st_table_free(vec_get(runs, i))
+    i = i + 1
+  }
+  vec_free(runs)
+  st_ver_free(r4_get32(s, 1))
+  r4_free(r4_get32(s, 0))
+  return r4_free(s)
+}
+
+fn st_set_crash_at(s: Int, stage: Int) -> Int {
+  return r4_set32(s, 6, stage)
+}
+
+fn st_failed(s: Int) -> Int {
+  return r4_get32(s, 5)
+}
+
+fn st_mem_len(s: Int) -> Int {
+  return pmap_len(r4_get32(s, 3))
+}
+
+fn st_runs_len(s: Int) -> Int {
+  return vec_len(r4_get32(s, 4))
+}
+
+fn st_run_table(s: Int, idx: Int) -> Int {
+  return vec_get(r4_get32(s, 4), idx)
+}
+
+fn st_wal_num(s: Int) -> Int {
+  return r4_get32(r4_get32(s, 1), 1)
+}
+
+fn st_write_at(s: Int, key_h: Int, key_off: Int, has_val: Int, val_h: Int, val_off: Int) -> Int {
+  if r4_get32(s, 5) != 0 { return -1 }
+  r4_set32(s, 5, 1)
+  let fr = st_encode_record(key_h, key_off, has_val, val_h, val_off)
+  let rc = el_wal_append_sync(r4_get32(s, 2), fr)
+  r4_free(fr)
+  if rc != 0 { return -1 }
+  let row = r4_alloc(ST_ROW_STRIDE)
+  r4_copy(row, 0, key_h, key_off, 8)
+  r4_set8(row, 8, if has_val != 0 { 1 } else { 0 })
+  if has_val != 0 {
+    r4_copy(row, 9, val_h, val_off, 8)
+  } else {
+    u_zero(row, 9, 8)
+  }
+  pmap_upsert(r4_get32(s, 3), row, 0)
+  r4_free(row)
+  r4_set32(s, 5, 0)
+  return 0
+}
+
+fn st_put_u32(s: Int, k: Int, v: Int) -> Int {
+  let kh = u64_from_u32(k)
+  let vh = u64_from_u32(v)
+  let rc = st_write_at(s, kh, 0, 1, vh, 0)
+  r4_free(kh)
+  r4_free(vh)
+  return rc
+}
+
+fn st_del_u32(s: Int, k: Int) -> Int {
+  let kh = u64_from_u32(k)
+  let rc = st_write_at(s, kh, 0, 0, kh, 0)
+  r4_free(kh)
+  return rc
+}
+
+// Returns 1 if found (writes 8-byte LE value to out_val8), 0 if missing/deleted.
+fn st_get_at(s: Int, key_h: Int, key_off: Int, out_val8: Int) -> Int {
+  let mem = r4_get32(s, 3)
+  let midx = pmap_find(mem, key_h, key_off)
+  if midx >= 0 {
+    let mdata = pmap_data(mem)
+    let moff = midx * ST_ROW_STRIDE
+    if r4_get8(mdata, moff + 8) == 0 { return 0 }
+    r4_copy(out_val8, 0, mdata, moff + 9, 8)
+    return 1
+  }
+  let runs = r4_get32(s, 4)
+  let mut i = vec_len(runs) - 1
+  while i >= 0 {
+    let res = st_table_lookup(vec_get(runs, i), key_h, key_off, out_val8)
+    if res == 1 { return 0 }
+    if res == 2 { return 1 }
+    i = i - 1
+  }
+  return 0
+}
+
+// Half-open [start8, end8) ascending live rows returned as pmap(ST_ROW_STRIDE).
+fn st_range_at(s: Int, start_h: Int, start_off: Int, end_h: Int, end_off: Int) -> Int {
+  let out = pmap_new(ST_ROW_STRIDE, 16)
+  if el_u64_cmp_at(start_h, start_off, end_h, end_off) >= 0 {
+    return out
+  }
+  let merged = pmap_new(ST_ROW_STRIDE, 32)
+  let runs = r4_get32(s, 4)
+  let mut i = 0
+  while i < vec_len(runs) {
+    let rows = st_table_rows(vec_get(runs, i))
+    let data = pmap_data(rows)
+    let n = pmap_len(rows)
+    let mut j = 0
+    while j < n {
+      let off = j * ST_ROW_STRIDE
+      if el_u64_cmp_at(data, off, start_h, start_off) >= 0 && el_u64_cmp_at(data, off, end_h, end_off) < 0 {
+        pmap_upsert(merged, data, off)
+      }
+      j = j + 1
+    }
+    i = i + 1
+  }
+  let mem = r4_get32(s, 3)
+  let md = pmap_data(mem)
+  let mn = pmap_len(mem)
+  let mut j = 0
+  while j < mn {
+    let off = j * ST_ROW_STRIDE
+    if el_u64_cmp_at(md, off, start_h, start_off) >= 0 && el_u64_cmp_at(md, off, end_h, end_off) < 0 {
+      pmap_upsert(merged, md, off)
+    }
+    j = j + 1
+  }
+  let mgd = pmap_data(merged)
+  let mgn = pmap_len(merged)
+  j = 0
+  while j < mgn {
+    let off = j * ST_ROW_STRIDE
+    if r4_get8(mgd, off + 8) != 0 {
+      pmap_push_sorted(out, mgd, off)
+    }
+    j = j + 1
+  }
+  pmap_free(merged)
+  return out
+}
+
+fn st_install(s: Int, level: Int, keep: Int, tbl: Int) -> Int {
+  if r4_get32(s, 5) != 0 {
+    st_table_free(tbl)
+    return -1
+  }
+  r4_set32(s, 5, 1)
+  let dir = r4_get32(s, 0)
+  let next_ver = st_ver_clone(r4_get32(s, 1))
+  let id = r4_get32(next_ver, 0)
+  if el_u64_inc_at(id, 0) != 0 {
+    st_ver_free(next_ver)
+    st_table_free(tbl)
+    return -1
+  }
+  st_ver_truncate_runs(next_ver, keep)
+  vec_push(r4_get32(next_ver, 2), level)
+  vec_push(r4_get32(next_ver, 3), u64_clone_at(id, 0))
+
+  let id_str = el_u64_to_str_at(id, 0)
+  let sfx = ".sst"
+  let sname = str_concat(id_str, sfx)
+  r4_free(sfx)
+  let tbytes = st_table_encode(tbl)
+  let rc_sst = st_publish_pending(dir, sname, tbytes)
+  r4_free(sname)
+  r4_free(tbytes)
+  if rc_sst != 0 {
+    r4_free(id_str)
+    st_ver_free(next_ver)
+    st_table_free(tbl)
+    return -1
+  }
+
+  let mut new_wpath = -1
+  if level == 0 {
+    u64_copy_at(r4_get32(next_ver, 1), 0, id, 0)
+    let wsfx = ".wal"
+    let wname = str_concat(id_str, wsfx)
+    r4_free(wsfx)
+    let empty = r4_alloc(0)
+    let rc_wal = st_publish_pending(dir, wname, empty)
+    r4_free(empty)
+    new_wpath = u_path_join(dir, wname)
+    r4_free(wname)
+    if rc_wal != 0 {
+      r4_free(new_wpath)
+      r4_free(id_str)
+      st_ver_free(next_ver)
+      st_table_free(tbl)
+      return -1
+    }
+  }
+  r4_free(id_str)
+
+  if r4_get32(s, 6) == 1 {
+    if new_wpath > 0 { r4_free(new_wpath) }
+    st_ver_free(next_ver)
+    st_table_free(tbl)
+    return -1
+  }
+
+  if st_ver_commit(next_ver, dir) != 0 {
+    if new_wpath > 0 { r4_free(new_wpath) }
+    st_ver_free(next_ver)
+    st_table_free(tbl)
+    return -1
+  }
+
+  if r4_get32(s, 6) == 2 {
+    if new_wpath > 0 { r4_free(new_wpath) }
+    st_ver_free(next_ver)
+    st_table_free(tbl)
+    return -1
+  }
+
+  if level == 0 {
+    let new_wal_slot = el_wal_open(new_wpath, -1)
+    r4_free(new_wpath)
+    if new_wal_slot <= 0 {
+      st_ver_free(next_ver)
+      st_table_free(tbl)
+      return -1
+    }
+    el_wal_close(r4_get32(s, 2))
+    r4_set32(s, 2, new_wal_slot)
+    pmap_clear(r4_get32(s, 3))
+  }
+
+  let runs = r4_get32(s, 4)
+  while vec_len(runs) > keep {
+    st_table_free(vec_pop(runs))
+  }
+  vec_push(runs, tbl)
+  st_ver_free(r4_get32(s, 1))
+  r4_set32(s, 1, next_ver)
+  st_ver_cleanup(next_ver, dir)
+  r4_set32(s, 5, 0)
+  return 0
+}
+
+fn st_flush(s: Int) -> Int {
+  if pmap_len(r4_get32(s, 3)) == 0 {
+    if r4_get32(s, 5) != 0 { return -1 }
+    return 0
+  }
+  let tbl = st_table_new(pmap_clone(r4_get32(s, 3)))
+  return st_install(s, 0, vec_len(r4_get32(s, 4)), tbl)
+}
+
+fn st_compact(s: Int) -> Int {
+  if r4_get32(s, 5) != 0 { return -1 }
+  let ver = r4_get32(s, 1)
+  let lvls = r4_get32(ver, 2)
+  let n = vec_len(lvls)
+  if n == 0 { return 0 }
+  let source = vec_get(lvls, n - 1)
+  if source == 2 { return 0 }
+  let target = source + 1
+  let mut keep = 0
+  while keep < n && vec_get(lvls, keep) > target {
+    keep = keep + 1
+  }
+  let runs = r4_get32(s, 4)
+  let drop_tomb = if target == 2 { 1 } else { 0 }
+  let merged = st_table_compact(runs, keep, n, drop_tomb)
+  return st_install(s, target, keep, merged)
+}
+
+fn st_snapshot_sync(s: Int, data: Int) -> Int {
+  if r4_get32(s, 5) != 0 { return -1 }
+  r4_set32(s, 5, 1)
+  let fr = u_frame_bytes(data)
+  let sname = "SYNC"
+  let rc = st_publish_pending(r4_get32(s, 0), sname, fr)
+  r4_free(sname)
+  r4_free(fr)
+  if rc != 0 { return -1 }
+  r4_set32(s, 5, 0)
+  return 0
+}
+
+// Returns byte handle >= 1, -2 if SYNC not found, -1 on error/corruption.
+fn st_load_sync(s: Int) -> Int {
+  let spath = u_path_join_lit(r4_get32(s, 0), "SYNC")
+  let raw = el_file_read(spath)
+  r4_free(spath)
+  if raw < 0 { return raw }
+  let out = u_unpack_one_frame(raw)
+  r4_free(raw)
+  return out
+}

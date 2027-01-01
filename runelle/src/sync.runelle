@@ -1,0 +1,233 @@
+// Elysia Runelle 1.1.0: Hybrid Logical Clock, Tombstone Retention & 16-Bucket Merkle Tree Sync
+module sync
+
+// Exact row layout matching Peer SYNC wire format (stride = 41):
+//   [0..8]   key (LE u64)
+//   [8..16]  clock.ms (LE u64)
+//   [16..24] clock.ctr (LE u64)
+//   [24..32] device (LE u64)
+//   [32]     deleted (0 or 1)
+//   [33..41] value (LE u64)
+const SY_ROW_STRIDE: Int = 41
+
+// Compare (clock.ms, clock.ctr) at two offsets. Returns -1 / 0 / 1.
+fn sy_clk_cmp_at(a: Int, a_off: Int, b: Int, b_off: Int) -> Int {
+  let c0 = el_u64_cmp_at(a, a_off, b, b_off)
+  if c0 != 0 { return c0 }
+  return el_u64_cmp_at(a, a_off + 8, b, b_off + 8)
+}
+
+// Compare (clock.ms, clock.ctr, device) stamp at two row offsets (where clock is at row_off + 8).
+fn sy_stamp_cmp_at(a: Int, a_off: Int, b: Int, b_off: Int) -> Int {
+  let cc = sy_clk_cmp_at(a, a_off + 8, b, b_off + 8)
+  if cc != 0 { return cc }
+  return el_u64_cmp_at(a, a_off + 24, b, b_off + 24)
+}
+
+// Full Edit comparison matching Rust derived Ord on (clock, device, deleted, value).
+fn sy_edit_cmp_at(a: Int, a_off: Int, b: Int, b_off: Int) -> Int {
+  let sc = sy_stamp_cmp_at(a, a_off, b, b_off)
+  if sc != 0 { return sc }
+  let da = r4_get8(a, a_off + 32)
+  let db = r4_get8(b, b_off + 32)
+  if da < db { return -1 }
+  if da > db { return 1 }
+  return el_u64_cmp_at(a, a_off + 33, b, b_off + 33)
+}
+
+// Advance HLC clock(16 bytes at clk_off) with physical now8 and remote16. Returns 0 ok, -1 overflow.
+fn sy_clk_tick(clk_h: Int, clk_off: Int, now8: Int, now_off: Int, rem16: Int, rem_off: Int) -> Int {
+  let hi = r4_alloc(16)
+  if sy_clk_cmp_at(clk_h, clk_off, rem16, rem_off) >= 0 {
+    r4_copy(hi, 0, clk_h, clk_off, 16)
+  } else {
+    r4_copy(hi, 0, rem16, rem_off, 16)
+  }
+  let mut rc = 0
+  if el_u64_cmp_at(now8, now_off, hi, 0) > 0 {
+    r4_copy(clk_h, clk_off, now8, now_off, 8)
+    u_wr_u64_u32(clk_h, clk_off + 8, 0)
+  } else {
+    r4_copy(clk_h, clk_off, hi, 0, 16)
+    if el_u64_inc_at(clk_h, clk_off + 8) != 0 {
+      rc = -1
+    }
+  }
+  r4_free(hi)
+  return rc
+}
+
+// FNV-1a 64-bit offset basis 14695981039346656037 = 0xcbf29ce484222325
+// LE bytes: lo = 0x84222325, hi = 0xcbf29ce4
+fn sy_fnv_init_at(h: Int, off: Int) -> Int {
+  u_wr_u64_lo_hi(h, off, 0x84222325, 0xcbf29ce4)
+  return 0
+}
+
+// Replica header (12 bytes): [0]=id8_h, [1]=clk16_h, [2]=rows_pmap(stride=41)
+fn sy_rep_new(id8_h: Int) -> Int {
+  let clk = r4_alloc(16)
+  u_zero(clk, 0, 16)
+  let r = r4_alloc(12)
+  r4_set32(r, 0, u64_clone_at(id8_h, 0))
+  r4_set32(r, 1, clk)
+  r4_set32(r, 2, pmap_new(SY_ROW_STRIDE, 16))
+  return r
+}
+
+fn sy_rep_new_u32(id: Int) -> Int {
+  let ih = u64_from_u32(id)
+  let r = sy_rep_new(ih)
+  r4_free(ih)
+  return r
+}
+
+fn sy_rep_free(r: Int) -> Int {
+  r4_free(r4_get32(r, 0))
+  r4_free(r4_get32(r, 1))
+  pmap_free(r4_get32(r, 2))
+  return r4_free(r)
+}
+
+fn sy_rep_rows(r: Int) -> Int {
+  return r4_get32(r, 2)
+}
+
+fn sy_rep_edit_at(r: Int, now8: Int, now_off: Int, key8: Int, key_off: Int, has_val: Int, val8: Int, val_off: Int) -> Int {
+  let clk = r4_get32(r, 1)
+  let zero16 = r4_alloc(16)
+  u_zero(zero16, 0, 16)
+  let rc = sy_clk_tick(clk, 0, now8, now_off, zero16, 0)
+  r4_free(zero16)
+  if rc != 0 { return -1 }
+  let row = r4_alloc(SY_ROW_STRIDE)
+  r4_copy(row, 0, key8, key_off, 8)
+  r4_copy(row, 8, clk, 0, 16)
+  r4_copy(row, 24, r4_get32(r, 0), 0, 8)
+  if has_val != 0 {
+    r4_set8(row, 32, 0)
+    r4_copy(row, 33, val8, val_off, 8)
+  } else {
+    r4_set8(row, 32, 1)
+    u_zero(row, 33, 8)
+  }
+  pmap_upsert(r4_get32(r, 2), row, 0)
+  r4_free(row)
+  return 0
+}
+
+fn sy_rep_edit_u32(r: Int, now_ms: Int, k: Int, has_val: Int, v: Int) -> Int {
+  let nh = u64_from_u32(now_ms)
+  let kh = u64_from_u32(k)
+  let vh = u64_from_u32(v)
+  let rc = sy_rep_edit_at(r, nh, 0, kh, 0, has_val, vh, 0)
+  r4_free(nh)
+  r4_free(kh)
+  r4_free(vh)
+  return rc
+}
+
+// Returns 1 if live value written to out_val8, 0 if missing or tombstoned.
+fn sy_rep_get_at(r: Int, key8: Int, key_off: Int, out_val8: Int) -> Int {
+  let rows = r4_get32(r, 2)
+  let idx = pmap_find(rows, key8, key_off)
+  if idx < 0 { return 0 }
+  let data = pmap_data(rows)
+  let off = idx * SY_ROW_STRIDE
+  if r4_get8(data, off + 32) != 0 { return 0 }
+  r4_copy(out_val8, 0, data, off + 33, 8)
+  return 1
+}
+
+// Merge delta pmap(SY_ROW_STRIDE) into replica at now8.
+fn sy_rep_merge(r: Int, now8: Int, now_off: Int, delta_pmap: Int) -> Int {
+  let rows = r4_get32(r, 2)
+  let clk = r4_get32(r, 1)
+  let ddata = pmap_data(delta_pmap)
+  let dn = pmap_len(delta_pmap)
+  let mut i = 0
+  while i < dn {
+    let doff = i * SY_ROW_STRIDE
+    let idx = pmap_find(rows, ddata, doff)
+    let mut take = 0
+    if idx < 0 {
+      take = 1
+    } else if sy_edit_cmp_at(pmap_data(rows), idx * SY_ROW_STRIDE, ddata, doff) < 0 {
+      take = 1
+    }
+    if take != 0 {
+      if sy_clk_tick(clk, 0, now8, now_off, ddata, doff + 8) != 0 {
+        return -1
+      }
+      pmap_upsert(rows, ddata, doff)
+    }
+    i = i + 1
+  }
+  return 0
+}
+
+// Compute 2-level 16-bucket Merkle digest: returns 136-byte handle ([0..8]=root, [8..136]=16 leaves).
+fn sy_rep_digest(r: Int) -> Int {
+  let d = r4_alloc(136)
+  let mut i = 0
+  while i < 16 {
+    sy_fnv_init_at(d, 8 + i * 8)
+    i = i + 1
+  }
+  let rows = r4_get32(r, 2)
+  let data = pmap_data(rows)
+  let n = pmap_len(rows)
+  let flag8 = u64_new()
+  i = 0
+  while i < n {
+    let roff = i * SY_ROW_STRIDE
+    let bucket = el_u64_mod_i32(data, roff, 16)
+    let loff = 8 + bucket * 8
+    el_u64_fnv_mix_at(d, loff, data, roff)       // key
+    el_u64_fnv_mix_at(d, loff, data, roff + 8)   // clock.0
+    el_u64_fnv_mix_at(d, loff, data, roff + 16)  // clock.1
+    el_u64_fnv_mix_at(d, loff, data, roff + 24)  // device
+    u_wr_u64_u32(flag8, 0, r4_get8(data, roff + 32))
+    el_u64_fnv_mix_at(d, loff, flag8, 0)         // deleted
+    el_u64_fnv_mix_at(d, loff, data, roff + 33)  // value
+    i = i + 1
+  }
+  r4_free(flag8)
+  sy_fnv_init_at(d, 0)
+  i = 0
+  while i < 16 {
+    el_u64_fnv_mix_at(d, 0, d, 8 + i * 8)
+    i = i + 1
+  }
+  return d
+}
+
+// Compute delta rows where our bucket hash differs from peer_digest. Returns pmap(SY_ROW_STRIDE).
+fn sy_rep_delta(r: Int, peer_digest: Int) -> Int {
+  let mine = sy_rep_digest(r)
+  let out = pmap_new(SY_ROW_STRIDE, 16)
+  let rows = r4_get32(r, 2)
+  let data = pmap_data(rows)
+  let n = pmap_len(rows)
+  let mut i = 0
+  while i < n {
+    let roff = i * SY_ROW_STRIDE
+    let bucket = el_u64_mod_i32(data, roff, 16)
+    let loff = 8 + bucket * 8
+    if u64_eq_at(mine, loff, peer_digest, loff) == 0 {
+      pmap_push_sorted(out, data, roff)
+    }
+    i = i + 1
+  }
+  r4_free(mine)
+  return out
+}
+
+fn sy_rep_rows_eq(a: Int, b: Int) -> Int {
+  let ra = r4_get32(a, 2)
+  let rb = r4_get32(b, 2)
+  let na = pmap_len(ra)
+  if na != pmap_len(rb) { return 0 }
+  if na == 0 { return 1 }
+  return u_bytes_eq_slice(pmap_data(ra), 0, pmap_data(rb), 0, na * SY_ROW_STRIDE)
+}
