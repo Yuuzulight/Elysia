@@ -1,12 +1,47 @@
+#if defined(_WIN32)
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <process.h>
+#else
 #define _POSIX_C_SOURCE 200809L
+#include <unistd.h>
+#endif
 #include "elysia.h"
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
+#if defined(_WIN32)
+static void cleanup_dir(const char *dir) {
+    char pattern[512];
+    int n = snprintf(pattern, sizeof(pattern), "%s\\*", dir);
+    if (n <= 0 || (size_t)n >= sizeof(pattern)) return;
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
+            char child[512];
+            int cn = snprintf(child, sizeof(child), "%s\\%s", dir, fd.cFileName);
+            if (cn <= 0 || (size_t)cn >= sizeof(child)) continue;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                cleanup_dir(child);
+            } else {
+                DeleteFileA(child);
+            }
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    RemoveDirectoryA(dir);
+}
+#else
 static void cleanup_dir(const char *dir) {
     char cmd[512];
     int n = snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
@@ -15,10 +50,17 @@ static void cleanup_dir(const char *dir) {
         (void)rc;
     }
 }
+#endif
 
 int main(void) {
     char dir[256];
+#if defined(_WIN32)
+    const char *tmp = getenv("TEMP");
+    if (!tmp || !tmp[0]) tmp = ".";
+    snprintf(dir, sizeof(dir), "%s\\elysia-ffi-smoke-%d", tmp, _getpid());
+#else
     snprintf(dir, sizeof(dir), "/tmp/elysia-ffi-smoke-%ld", (long)getpid());
+#endif
     cleanup_dir(dir);
 
     elysia_db *db = NULL;
